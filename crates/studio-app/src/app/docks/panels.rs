@@ -1348,9 +1348,9 @@ impl StudioLiteApp {
                 };
                 let btn = egui::Button::new(
                     RichText::new(btn_lbl)
-                    .color(Color32::WHITE)
-                    .strong()
-                    .size(11.5),
+                        .color(Color32::WHITE)
+                        .strong()
+                        .size(11.5),
                 )
                 .fill(ACCENT_CRIMSON)
                 .stroke(Stroke::NONE)

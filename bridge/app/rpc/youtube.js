@@ -30,6 +30,8 @@ module.exports = function createYoutubeRpcHandlers(ctx) {
 
     'youtube.logout': async () => youtubeAuth.logoutYoutube(),
 
+    'youtube.listBroadcasts': async () => youtubeAuth.listUpcomingBroadcasts(),
+
     'youtube.startStream': async (params = {}) => {
       const width = Number(params.width) || state.canvasWidth || 1920;
       const height = Number(params.height) || state.canvasHeight || 1080;
@@ -103,6 +105,13 @@ module.exports = function createYoutubeRpcHandlers(ctx) {
           description: params.description,
           privacy: params.privacy,
           latency: params.latency,
+          categoryId: params.categoryId,
+          madeForKids: params.madeForKids,
+          enableDvr: params.enableDvr,
+          enableAutoStart: params.enableAutoStart,
+          enableAutoStop: params.enableAutoStop,
+          thumbnailPath: params.thumbnailPath,
+          existingBroadcastId: params.existingBroadcastId,
         });
         rtmpUrl = prepared.rtmpUrl;
         streamKey = prepared.streamKey;

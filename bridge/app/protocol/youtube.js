@@ -7,12 +7,15 @@ const YOUTUBE_OAUTH_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const YOUTUBE_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const YOUTUBE_OAUTH_REVOKE_URL = 'https://oauth2.googleapis.com/revoke';
 const YOUTUBE_API_BASE = 'https://www.googleapis.com/youtube/v3';
+const YOUTUBE_UPLOAD_BASE = 'https://www.googleapis.com/upload/youtube/v3';
 const YOUTUBE_OAUTH_SCOPES = Object.freeze([
   'https://www.googleapis.com/auth/youtube',
   'https://www.googleapis.com/auth/userinfo.profile',
 ]);
 const YOUTUBE_PRIVACY_VALUES = Object.freeze(['public', 'unlisted', 'private']);
 const YOUTUBE_LATENCY_VALUES = Object.freeze(['normal', 'low', 'ultraLow']);
+const YOUTUBE_MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024; // 2 MB YouTube API limit
+const YOUTUBE_DEFAULT_CATEGORY_ID = '20'; // Gaming
 
 function base64UrlEncode(buf) {
   return Buffer.from(buf)
@@ -218,6 +221,10 @@ function buildYoutubeBroadcastInsertBody({
   description = '',
   privacyStatus = 'public',
   latencyPreference = 'low',
+  madeForKids = false,
+  enableDvr = true,
+  enableAutoStart = true,
+  enableAutoStop = true,
   scheduledStartTime,
 } = {}) {
   const cleanTitle = String(title || 'Live Stream').trim().slice(0, 100) || 'Live Stream';
@@ -233,16 +240,77 @@ function buildYoutubeBroadcastInsertBody({
     },
     status: {
       privacyStatus: normalizeYoutubePrivacy(privacyStatus),
-      selfDeclaredMadeForKids: false,
+      selfDeclaredMadeForKids: Boolean(madeForKids),
     },
     contentDetails: {
-      enableAutoStart: true,
-      enableAutoStop: true,
-      enableDvr: true,
+      enableAutoStart: enableAutoStart !== false,
+      enableAutoStop: enableAutoStop !== false,
+      enableDvr: enableDvr !== false,
       latencyPreference: normalizeYoutubeLatency(latencyPreference),
       recordFromStart: true,
     },
   };
+}
+
+function buildYoutubeVideoCategoryUpdateBody({
+  broadcastId,
+  title,
+  description = '',
+  categoryId = YOUTUBE_DEFAULT_CATEGORY_ID,
+} = {}) {
+  const id = String(broadcastId || '').trim();
+  if (!id) throw new Error('broadcastId is required');
+  const cleanCat = /^\d+$/.test(String(categoryId || '').trim())
+    ? String(categoryId).trim()
+    : YOUTUBE_DEFAULT_CATEGORY_ID;
+  return {
+    id,
+    snippet: {
+      title: String(title || 'Live Stream').trim().slice(0, 100) || 'Live Stream',
+      description: String(description || '').trim().slice(0, 5000),
+      categoryId: cleanCat,
+    },
+  };
+}
+
+function detectThumbnailMime(filePath, buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 8) {
+    throw new Error('Thumbnail file is empty or unreadable');
+  }
+  if (buf.length > YOUTUBE_MAX_THUMBNAIL_BYTES) {
+    throw new Error('YouTube thumbnail must be 2 MB or smaller');
+  }
+  // Check magic bytes first (PNG / JPEG)
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'image/png';
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  const lower = String(filePath || '').toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  throw new Error('YouTube thumbnail must be a PNG or JPG image');
+}
+
+function normalizeUpcomingBroadcasts(apiResp) {
+  const items = apiResp && Array.isArray(apiResp.items) ? apiResp.items : [];
+  const out = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.id || '').trim();
+    if (!id) continue;
+    const snippet = item.snippet || {};
+    const status = item.status || {};
+    out.push({
+      id,
+      title: String(snippet.title || 'Untitled Broadcast').trim(),
+      description: String(snippet.description || '').trim(),
+      privacyStatus: normalizeYoutubePrivacy(status.privacyStatus),
+      scheduledStartTime: String(snippet.scheduledStartTime || '').trim(),
+    });
+  }
+  return out;
 }
 
 function buildYoutubeStreamInsertBody({ title = 'TikTok Studio Lite Multistream' } = {}) {
@@ -328,9 +396,12 @@ module.exports = {
   YOUTUBE_OAUTH_TOKEN_URL,
   YOUTUBE_OAUTH_REVOKE_URL,
   YOUTUBE_API_BASE,
+  YOUTUBE_UPLOAD_BASE,
   YOUTUBE_OAUTH_SCOPES,
   YOUTUBE_PRIVACY_VALUES,
   YOUTUBE_LATENCY_VALUES,
+  YOUTUBE_MAX_THUMBNAIL_BYTES,
+  YOUTUBE_DEFAULT_CATEGORY_ID,
   generatePkcePair,
   buildGoogleAuthUrl,
   parseOAuthCallbackQuery,
@@ -342,7 +413,10 @@ module.exports = {
   adjustCodecParamForYoutube,
   buildYoutubeStreamConfig,
   buildYoutubeBroadcastInsertBody,
+  buildYoutubeVideoCategoryUpdateBody,
   buildYoutubeStreamInsertBody,
+  detectThumbnailMime,
+  normalizeUpcomingBroadcasts,
   extractYoutubeChannelInfo,
   extractYoutubeIngestFromStream,
   pickReusableYoutubeStream,

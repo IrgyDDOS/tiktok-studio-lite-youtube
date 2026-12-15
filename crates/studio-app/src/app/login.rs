@@ -218,11 +218,7 @@ impl StudioLiteApp {
         self.busy_label = Some("Signing in to Google...".into());
         let tx = self.tx.clone();
         thread::spawn(move || {
-            match client.call(
-                "youtube.startGoogleLogin",
-                params,
-                Duration::from_secs(200),
-            ) {
+            match client.call("youtube.startGoogleLogin", params, Duration::from_secs(200)) {
                 Ok(status) => {
                     let _ = tx.send(WorkerMsg::YoutubeAuthUpdated(status));
                 }
@@ -276,6 +272,92 @@ impl StudioLiteApp {
             }
         });
     }
+    pub(in crate::app) fn spawn_youtube_thumbnail_picker(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'YouTube Thumbnail (*.jpg;*.jpeg;*.png)|*.jpg;*.jpeg;*.png|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
+                .output()
+            {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    let _ = tx.send(WorkerMsg::YoutubeThumbnailPicked(picked));
+                }
+            }
+        });
+    }
+
+    pub(in crate::app) fn fetch_youtube_broadcasts(&mut self) {
+        if !self.yt_logged_in || self.yt_broadcasts_loading {
+            return;
+        }
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        self.yt_broadcasts_loading = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut list = Vec::new();
+            if let Ok(resp) = client.call("youtube.listBroadcasts", json!({}), Duration::from_secs(15))
+                && let Some(arr) = resp["broadcasts"].as_array()
+            {
+                for item in arr {
+                    let id = item["id"].as_str().unwrap_or("").trim().to_string();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    list.push(YoutubeBroadcastItem {
+                        id,
+                        title: item["title"]
+                            .as_str()
+                            .unwrap_or("Untitled Broadcast")
+                            .trim()
+                            .to_string(),
+                        privacy_status: item["privacyStatus"]
+                            .as_str()
+                            .unwrap_or("public")
+                            .trim()
+                            .to_string(),
+                        scheduled_start_time: item["scheduledStartTime"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                    });
+                }
+            }
+            let _ = tx.send(WorkerMsg::YoutubeBroadcastsLoaded(list));
+        });
+    }
+
+    pub(in crate::app) fn ensure_yt_thumbnail_texture(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<egui::TextureId> {
+        let path = self.profile.youtube.thumbnail_path.trim().to_string();
+        if path.is_empty() {
+            self.yt_thumb_preview = None;
+            return None;
+        }
+        if let Some((cached_path, tex)) = &self.yt_thumb_preview
+            && cached_path == &path
+        {
+            return Some(tex.id());
+        }
+        if let Some(img) = load_image_file_to_color_image(Path::new(&path), Some((256, 144))) {
+            let tex = ctx.load_texture("yt_thumb_preview", img, TextureOptions::LINEAR);
+            let id = tex.id();
+            self.yt_thumb_preview = Some((path, tex));
+            Some(id)
+        } else {
+            self.yt_thumb_preview = None;
+            None
+        }
+    }
+
     pub(super) fn import_original_session(&mut self) {
         let own_pid = self.bridge.as_ref().map_or(0, |b| b.child_pid());
         let allowed = if own_pid > 0 { vec![own_pid] } else { vec![] };
@@ -656,22 +738,40 @@ impl StudioLiteApp {
                     }
                 } else {
                     let can_yt = !self.yt_busy && !self.yt_is_live && self.bridge.is_some();
+                    let can_google_login = can_yt
+                        && (self.yt_has_oauth_client
+                            || !self.yt_oauth_client_id_input.trim().is_empty());
+                    let google_btn = egui::Button::new(
+                        RichText::new("Connect Google Account (Browser)")
+                            .color(Color32::WHITE)
+                            .strong()
+                            .size(12.5),
+                    )
+                    .fill(OBS_BLUE_SELECTED)
+                    .stroke(Stroke::NONE)
+                    .min_size(Vec2::new(inner_w, 30.0));
+                    let resp = ui.add_enabled(can_google_login, google_btn);
+                    if !can_google_login && !self.yt_busy {
+                        resp.on_disabled_hover_text(
+                            "Import client_secret.json (1x setup) below first, or use Manual Stream Key in Settings -> Stream.",
+                        );
+                    } else if resp.clicked() {
+                        self.start_youtube_google_login();
+                    }
+                    ui.add_space(6.0);
                     if self.yt_has_oauth_client {
                         ui.label(
                             RichText::new(format!(
-                                "OAuth Client saved ({})",
+                                "OAuth ready ({}) — click above to pick your Google account in browser.",
                                 self.yt_client_id_preview
                             ))
-                            .color(TEXT_SECONDARY)
+                            .color(STATE_EMERALD)
                             .size(11.0),
                         );
-                        ui.add_space(4.0);
                     }
-                    ui.collapsing("Google OAuth Client (Desktop App)", |ui| {
+                    ui.collapsing("OAuth Client Setup (1x)", |ui| {
                         ui.small(
-                            "1. Google Cloud Console -> Enable YouTube Data API v3\n\
-                             2. Create OAuth Client ID (type: Desktop app)\n\
-                             3. Import client_secret.json or paste Client ID & Secret below.",
+                            "Import your Google Cloud Desktop OAuth JSON once; after that sign-in is 1-click like OBS.",
                         );
                         ui.add_space(4.0);
                         if ui
@@ -696,7 +796,10 @@ impl StudioLiteApp {
                         ui.add_space(4.0);
                         let has_input = !self.yt_oauth_client_id_input.trim().is_empty();
                         if ui
-                            .add_enabled(can_yt && has_input, egui::Button::new("Save OAuth Client"))
+                            .add_enabled(
+                                can_yt && has_input,
+                                egui::Button::new("Save OAuth Client"),
+                            )
                             .clicked()
                         {
                             let cid = self.yt_oauth_client_id_input.trim().to_string();
@@ -707,27 +810,6 @@ impl StudioLiteApp {
                             }));
                         }
                     });
-                    ui.add_space(6.0);
-                    let can_google_login = can_yt
-                        && (self.yt_has_oauth_client
-                            || !self.yt_oauth_client_id_input.trim().is_empty());
-                    let google_btn = egui::Button::new(
-                        RichText::new("Sign in with Google (Browser)")
-                            .color(Color32::WHITE)
-                            .strong()
-                            .size(12.0),
-                    )
-                    .fill(OBS_BLUE_SELECTED)
-                    .stroke(Stroke::NONE)
-                    .min_size(Vec2::new(inner_w, 28.0));
-                    let resp = ui.add_enabled(can_google_login, google_btn);
-                    if !can_google_login && !self.yt_busy {
-                        resp.on_disabled_hover_text(
-                            "Configure Google OAuth Client ID above first, or use Manual Stream Key in Settings -> Stream.",
-                        );
-                    } else if resp.clicked() {
-                        self.start_youtube_google_login();
-                    }
                 }
 
                 if let Some(yt_err) = &self.yt_error {

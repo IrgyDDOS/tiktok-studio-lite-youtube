@@ -669,8 +669,16 @@ impl StudioLiteApp {
 
         let use_google = self.profile.youtube.auth_mode == YoutubeAuthMode::GoogleAccount;
         let title = self.youtube_effective_title();
+        let description = self.profile.youtube.description.clone();
+        let category_id = self.profile.youtube.category_id.clone();
         let privacy = self.profile.youtube.privacy.clone();
         let latency = self.profile.youtube.latency.clone();
+        let made_for_kids = self.profile.youtube.made_for_kids;
+        let enable_dvr = self.profile.youtube.enable_dvr;
+        let enable_auto_start = self.profile.youtube.enable_auto_start;
+        let enable_auto_stop = self.profile.youtube.enable_auto_stop;
+        let thumbnail_path = self.profile.youtube.thumbnail_path.clone();
+        let existing_broadcast_id = self.profile.youtube.existing_broadcast_id.clone();
         let rtmp_url = self.profile.youtube.rtmp_url.clone();
         let stream_key = self.profile.youtube.stream_key.clone();
 
@@ -734,8 +742,16 @@ impl StudioLiteApp {
                     "audioBitrateKbps": audio_bitrate_kbps,
                     "useGoogleAccount": use_google,
                     "title": title,
+                    "description": description,
+                    "categoryId": category_id,
                     "privacy": privacy,
                     "latency": latency,
+                    "madeForKids": made_for_kids,
+                    "enableDvr": enable_dvr,
+                    "enableAutoStart": enable_auto_start,
+                    "enableAutoStop": enable_auto_stop,
+                    "thumbnailPath": thumbnail_path,
+                    "existingBroadcastId": existing_broadcast_id,
                     "rtmpUrl": rtmp_url,
                     "streamKey": stream_key,
                 }),
@@ -911,16 +927,26 @@ impl StudioLiteApp {
                     self.busy_label = None;
                     self.yt_error = None;
                     self.apply_youtube_auth_json(&yt_val);
-                }
-                WorkerMsg::YoutubeClientJsonPicked(path) => {
-                    match std::fs::read_to_string(&path) {
-                        Ok(raw) => {
-                            self.save_youtube_oauth_client_raw(json!({ "clientJson": raw }));
-                        }
-                        Err(e) => {
-                            self.yt_error = Some(format!("Could not read OAuth JSON file: {e}"));
-                        }
+                    if self.yt_logged_in {
+                        self.fetch_youtube_broadcasts();
                     }
+                }
+                WorkerMsg::YoutubeClientJsonPicked(path) => match std::fs::read_to_string(&path) {
+                    Ok(raw) => {
+                        self.save_youtube_oauth_client_raw(json!({ "clientJson": raw }));
+                    }
+                    Err(e) => {
+                        self.yt_error = Some(format!("Could not read OAuth JSON file: {e}"));
+                    }
+                },
+                WorkerMsg::YoutubeThumbnailPicked(path) => {
+                    self.profile.youtube.thumbnail_path = path;
+                    self.yt_thumb_preview = None;
+                    self.save_profile();
+                }
+                WorkerMsg::YoutubeBroadcastsLoaded(list) => {
+                    self.yt_broadcasts_loading = false;
+                    self.yt_broadcasts = list;
                 }
                 WorkerMsg::YoutubeLiveStarted {
                     stream_id,
@@ -969,9 +995,7 @@ impl StudioLiteApp {
                     if self.yt_is_live {
                         self.yt_bitrate_kbps = send_bitrate_kbps;
                         self.yt_drops = total_drops;
-                        if !is_streaming
-                            && let Some(err) = last_error
-                        {
+                        if !is_streaming && let Some(err) = last_error {
                             self.yt_error = Some(err);
                         }
                     }

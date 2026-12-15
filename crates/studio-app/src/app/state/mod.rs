@@ -116,6 +116,8 @@ pub(in crate::app) enum WorkerMsg {
     AuthUpdated(Value),
     YoutubeAuthUpdated(Value),
     YoutubeClientJsonPicked(String),
+    YoutubeThumbnailPicked(String),
+    YoutubeBroadcastsLoaded(Vec<YoutubeBroadcastItem>),
     YoutubeLiveStarted {
         stream_id: String,
         broadcast_id: String,
@@ -760,6 +762,9 @@ pub struct StudioLiteApp {
     pub(in crate::app) yt_drops: i64,
     pub(in crate::app) yt_error: Option<String>,
     pub(in crate::app) yt_stop_flag: Option<Arc<AtomicBool>>,
+    pub(in crate::app) yt_broadcasts: Vec<YoutubeBroadcastItem>,
+    pub(in crate::app) yt_broadcasts_loading: bool,
+    pub(in crate::app) yt_thumb_preview: Option<(String, TextureHandle)>,
 
     // Live Feed (Comments, Follows, Gifts, Shares, Likes, Joins, Subscribes)
     pub(in crate::app) live_feed: LiveFeedState,
@@ -1087,6 +1092,9 @@ impl StudioLiteApp {
             yt_drops: 0,
             yt_error: None,
             yt_stop_flag: None,
+            yt_broadcasts: Vec::new(),
+            yt_broadcasts_loading: false,
+            yt_thumb_preview: None,
             live_feed: initial_live_feed,
             live_feed_settings_open: auto_open_live_feed_gear,
             live_feed_popped_out: false,

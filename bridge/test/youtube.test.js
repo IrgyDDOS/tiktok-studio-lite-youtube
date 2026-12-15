@@ -20,7 +20,10 @@ const {
   normalizeYoutubeIngest,
   buildYoutubeStreamConfig,
   buildYoutubeBroadcastInsertBody,
+  buildYoutubeVideoCategoryUpdateBody,
   buildYoutubeStreamInsertBody,
+  detectThumbnailMime,
+  normalizeUpcomingBroadcasts,
   extractYoutubeChannelInfo,
   pickReusableYoutubeStream,
   redactYoutubeStreamKey,
@@ -146,16 +149,59 @@ test('YouTube Data API v3 body builders and response extractors work cleanly', (
 
   const bc = buildYoutubeBroadcastInsertBody({
     title: 'Dual Stream Test',
+    description: 'Live on TikTok + YouTube',
     privacyStatus: 'unlisted',
     latencyPreference: 'ultraLow',
+    madeForKids: false,
+    enableDvr: false,
+    enableAutoStart: true,
+    enableAutoStop: false,
     scheduledStartTime: '2026-12-15T10:00:00.000Z',
   });
   assert.equal(bc.snippet.title, 'Dual Stream Test');
+  assert.equal(bc.snippet.description, 'Live on TikTok + YouTube');
   assert.equal(bc.status.privacyStatus, 'unlisted');
   assert.equal(bc.status.selfDeclaredMadeForKids, false);
   assert.equal(bc.contentDetails.enableAutoStart, true);
-  assert.equal(bc.contentDetails.enableAutoStop, true);
+  assert.equal(bc.contentDetails.enableAutoStop, false);
+  assert.equal(bc.contentDetails.enableDvr, false);
   assert.equal(bc.contentDetails.latencyPreference, 'ultraLow');
+
+  const catUpdate = buildYoutubeVideoCategoryUpdateBody({
+    broadcastId: 'bc_123',
+    title: 'Dual Stream Test',
+    description: 'Desc',
+    categoryId: '20',
+  });
+  assert.equal(catUpdate.id, 'bc_123');
+  assert.equal(catUpdate.snippet.categoryId, '20');
+
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+  const jpgMagic = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49]);
+  assert.equal(detectThumbnailMime('thumb.png', pngMagic), 'image/png');
+  assert.equal(detectThumbnailMime('thumb.jpg', jpgMagic), 'image/jpeg');
+  assert.throws(() => detectThumbnailMime('bad.gif', Buffer.from('GIF89a0000')), /PNG or JPG/i);
+  assert.throws(
+    () => detectThumbnailMime('huge.png', Buffer.concat([pngMagic, Buffer.alloc(2 * 1024 * 1024)])),
+    /2 MB/i
+  );
+
+  const upcoming = normalizeUpcomingBroadcasts({
+    items: [
+      {
+        id: 'bc_sched_1',
+        snippet: {
+          title: 'Ranked Night',
+          description: 'Join!',
+          scheduledStartTime: '2026-12-15T15:00:00Z',
+        },
+        status: { privacyStatus: 'public' },
+      },
+    ],
+  });
+  assert.equal(upcoming.length, 1);
+  assert.equal(upcoming[0].id, 'bc_sched_1');
+  assert.equal(upcoming[0].title, 'Ranked Night');
 
   const st = buildYoutubeStreamInsertBody();
   assert.equal(st.cdn.ingestionType, 'rtmp');

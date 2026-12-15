@@ -12,16 +12,31 @@ impl StudioLiteApp {
         let mut open_account_now = false;
         let mut open_yt_settings_now = false;
         let mut toggle_yt_live_now = false;
+        let mut pick_yt_thumb_now = false;
+        let mut clear_yt_thumb_now = false;
+        let mut refresh_yt_broadcasts_now = false;
         let mut picked_tag: Option<(String, String)> = None;
+        let yt_thumb_tex = self.ensure_yt_thumbnail_texture(ctx);
 
         show_studio_modal(
             ctx,
             "obs_manage_broadcast_modal",
             "Manage Broadcast",
             None,
-            440.0,
+            510.0,
             &mut open,
             |ui, inner_w| {
+                egui::ScrollArea::vertical()
+                    .id_salt("obs_manage_broadcast_scroll")
+                    .max_height(480.0)
+                    .show(ui, |ui| {
+                ui.label(
+                    RichText::new("TikTok Broadcast")
+                        .color(TEXT_PRIMARY)
+                        .strong()
+                        .size(12.5),
+                );
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new("Stream Title")
                         .color(TEXT_SECONDARY)
@@ -285,9 +300,7 @@ impl StudioLiteApp {
                                 .add_enabled(
                                     !self.yt_busy,
                                     egui::Button::new(
-                                        RichText::new("Stop YT")
-                                            .color(Color32::WHITE)
-                                            .size(11.0),
+                                        RichText::new("Stop YT").color(Color32::WHITE).size(11.0),
                                     )
                                     .fill(ACCENT_CRIMSON),
                                 )
@@ -338,9 +351,292 @@ impl StudioLiteApp {
                         })
                         .size(11.0),
                 );
+
+                if self.profile.youtube.auth_mode == YoutubeAuthMode::GoogleAccount {
+                    ui.add_space(6.0);
+                    // Broadcast selector: Create New Broadcast or pick scheduled YouTube broadcast
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Broadcast").color(TEXT_SECONDARY).size(11.5));
+                        let cur_bc_lbl = if self.profile.youtube.existing_broadcast_id.is_empty() {
+                            "Create New Broadcast".to_string()
+                        } else {
+                            self.yt_broadcasts
+                                .iter()
+                                .find(|b| b.id == self.profile.youtube.existing_broadcast_id)
+                                .map(|b| format!("{} ({})", b.title, b.privacy_status))
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "Scheduled ({})",
+                                        self.profile.youtube.existing_broadcast_id
+                                    )
+                                })
+                        };
+                        egui::ComboBox::from_id_salt("yt_existing_bc_combo")
+                            .selected_text(cur_bc_lbl)
+                            .width((inner_w - 155.0).max(160.0))
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.profile.youtube.existing_broadcast_id,
+                                        String::new(),
+                                        "Create New Broadcast",
+                                    )
+                                    .changed()
+                                {
+                                    self.save_profile();
+                                }
+                                for bc in &self.yt_broadcasts {
+                                    let lbl = format!("{} ({})", bc.title, bc.privacy_status);
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.profile.youtube.existing_broadcast_id,
+                                            bc.id.clone(),
+                                            lbl,
+                                        )
+                                        .changed()
+                                    {
+                                        self.save_profile();
+                                    }
+                                }
+                            });
+                        if ui
+                            .add_enabled(
+                                self.yt_logged_in && !self.yt_broadcasts_loading && !self.yt_is_live,
+                                egui::Button::new(if self.yt_broadcasts_loading {
+                                    "..."
+                                } else {
+                                    "Refresh"
+                                }),
+                            )
+                            .on_hover_text("Load upcoming scheduled YouTube broadcasts")
+                            .clicked()
+                        {
+                            refresh_yt_broadcasts_now = true;
+                        }
+                    });
+
+                    if self.profile.youtube.existing_broadcast_id.is_empty() {
+                        ui.add_space(4.0);
+                        if ui
+                            .add_enabled(
+                                !self.yt_is_live,
+                                egui::Checkbox::new(
+                                    &mut self.profile.youtube.sync_title_with_tiktok,
+                                    "Use same Title as TikTok",
+                                ),
+                            )
+                            .changed()
+                        {
+                            self.save_profile();
+                        }
+                        if !self.profile.youtube.sync_title_with_tiktok
+                            && ui
+                                .add_enabled(
+                                    !self.yt_is_live,
+                                    egui::TextEdit::singleline(
+                                        &mut self.profile.youtube.custom_title,
+                                    )
+                                    .hint_text("YouTube live title...")
+                                    .desired_width((inner_w - 16.0).max(200.0)),
+                                )
+                                .changed()
+                        {
+                            self.save_profile();
+                        }
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("YouTube Description")
+                                .color(TEXT_SECONDARY)
+                                .size(11.5),
+                        );
+                        if ui
+                            .add_enabled(
+                                !self.yt_is_live,
+                                egui::TextEdit::multiline(&mut self.profile.youtube.description)
+                                    .hint_text("Stream description, links, socials...")
+                                    .desired_rows(3)
+                                    .desired_width((inner_w - 16.0).max(200.0)),
+                            )
+                            .changed()
+                        {
+                            self.save_profile();
+                        }
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let cur_cat = YOUTUBE_CATEGORIES
+                                .iter()
+                                .find(|(id, _)| *id == self.profile.youtube.category_id.as_str())
+                                .map_or("Gaming", |(_, name)| *name);
+                            egui::ComboBox::from_id_salt("yt_bc_category_combo")
+                                .selected_text(cur_cat)
+                                .width(136.0)
+                                .show_ui(ui, |ui| {
+                                    for (cid, cname) in YOUTUBE_CATEGORIES {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.profile.youtube.category_id,
+                                                (*cid).to_string(),
+                                                *cname,
+                                            )
+                                            .changed()
+                                        {
+                                            self.save_profile();
+                                        }
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt("yt_bc_privacy_combo")
+                                .selected_text(match self.profile.youtube.privacy.as_str() {
+                                    "unlisted" => "Unlisted",
+                                    "private" => "Private",
+                                    _ => "Public",
+                                })
+                                .width(92.0)
+                                .show_ui(ui, |ui| {
+                                    for (val, lbl) in [
+                                        ("public", "Public"),
+                                        ("unlisted", "Unlisted"),
+                                        ("private", "Private"),
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.profile.youtube.privacy,
+                                                val.to_string(),
+                                                lbl,
+                                            )
+                                            .changed()
+                                        {
+                                            self.save_profile();
+                                        }
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt("yt_bc_latency_combo")
+                                .selected_text(match self.profile.youtube.latency.as_str() {
+                                    "normal" => "Normal",
+                                    "ultraLow" => "Ultra-Low",
+                                    _ => "Low Latency",
+                                })
+                                .width(102.0)
+                                .show_ui(ui, |ui| {
+                                    for (val, lbl) in [
+                                        ("normal", "Normal"),
+                                        ("low", "Low Latency"),
+                                        ("ultraLow", "Ultra-Low"),
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.profile.youtube.latency,
+                                                val.to_string(),
+                                                lbl,
+                                            )
+                                            .changed()
+                                        {
+                                            self.save_profile();
+                                        }
+                                    }
+                                });
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.yt_is_live,
+                                    egui::Checkbox::new(
+                                        &mut self.profile.youtube.made_for_kids,
+                                        "Made for Kids",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                self.save_profile();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.yt_is_live,
+                                    egui::Checkbox::new(
+                                        &mut self.profile.youtube.enable_dvr,
+                                        "Enable DVR",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                self.save_profile();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.yt_is_live,
+                                    egui::Checkbox::new(
+                                        &mut self.profile.youtube.enable_auto_start,
+                                        "Auto-start",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                self.save_profile();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.yt_is_live,
+                                    egui::Checkbox::new(
+                                        &mut self.profile.youtube.enable_auto_stop,
+                                        "Auto-stop",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                self.save_profile();
+                            }
+                        });
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("YouTube Thumbnail (JPG/PNG, max 2 MB)")
+                            .color(TEXT_SECONDARY)
+                            .size(11.5),
+                    );
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        if let Some(tid) = yt_thumb_tex {
+                            ui.image((tid, Vec2::new(112.0, 63.0)));
+                        }
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.yt_is_live,
+                                        egui::Button::new("Select Thumbnail..."),
+                                    )
+                                    .clicked()
+                                {
+                                    pick_yt_thumb_now = true;
+                                }
+                                if !self.profile.youtube.thumbnail_path.is_empty()
+                                    && ui
+                                        .add_enabled(!self.yt_is_live, egui::Button::new("Clear"))
+                                        .clicked()
+                                {
+                                    clear_yt_thumb_now = true;
+                                }
+                            });
+                            if !self.profile.youtube.thumbnail_path.is_empty() {
+                                let fname = Path::new(&self.profile.youtube.thumbnail_path)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(&self.profile.youtube.thumbnail_path);
+                                ui.label(RichText::new(fname).color(TEXT_MUTED).size(10.5));
+                            }
+                        });
+                    });
+                }
+
                 if let Some(yt_err) = &self.yt_error {
+                    ui.add_space(4.0);
                     ui.label(RichText::new(yt_err).color(STATE_RED).size(11.0));
                 }
+                });
 
                 modal_footer_sep(ui, inner_w);
                 ui.horizontal(|ui| {
@@ -404,6 +700,17 @@ impl StudioLiteApp {
             } else {
                 self.start_youtube_stream();
             }
+        }
+        if pick_yt_thumb_now {
+            self.spawn_youtube_thumbnail_picker();
+        }
+        if clear_yt_thumb_now {
+            self.profile.youtube.thumbnail_path.clear();
+            self.yt_thumb_preview = None;
+            self.save_profile();
+        }
+        if refresh_yt_broadcasts_now {
+            self.fetch_youtube_broadcasts();
         }
         if close_now {
             open = false;

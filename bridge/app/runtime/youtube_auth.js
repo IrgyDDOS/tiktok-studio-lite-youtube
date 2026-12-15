@@ -6,11 +6,15 @@ module.exports = function createYoutubeAuthRuntime(ctx) {
   const { crypto, debugBridgeCatch, electron, fs, http, https, path, state, userDataDir } = ctx;
   const {
     YOUTUBE_API_BASE,
+    YOUTUBE_UPLOAD_BASE,
     YOUTUBE_OAUTH_REVOKE_URL,
     YOUTUBE_OAUTH_TOKEN_URL,
     buildGoogleAuthUrl,
     buildYoutubeBroadcastInsertBody,
+    buildYoutubeVideoCategoryUpdateBody,
     buildYoutubeStreamInsertBody,
+    detectThumbnailMime,
+    normalizeUpcomingBroadcasts,
     extractYoutubeChannelInfo,
     extractYoutubeIngestFromStream,
     generatePkcePair,
@@ -431,21 +435,39 @@ module.exports = function createYoutubeAuthRuntime(ctx) {
 
     saveStore({ ...loadStore(), cachedIngest: ingest });
 
-    const broadcastBody = buildYoutubeBroadcastInsertBody({
-      title: params.title || 'Live Stream',
-      description: params.description || '',
-      privacyStatus: params.privacy || 'public',
-      latencyPreference: params.latency || 'low',
-    });
+    const existingId = String(params.existingBroadcastId || '').trim();
+    let broadcastId = existingId;
 
-    const createdBroadcast = await ytApiRequest('/liveBroadcasts', {
-      method: 'POST',
-      query: { part: 'snippet,status,contentDetails' },
-      body: broadcastBody,
-    });
-    const broadcastId = String((createdBroadcast && createdBroadcast.id) || '').trim();
     if (!broadcastId) {
-      throw new Error('YouTube API did not return a broadcast ID');
+      const broadcastBody = buildYoutubeBroadcastInsertBody({
+        title: params.title || 'Live Stream',
+        description: params.description || '',
+        privacyStatus: params.privacy || 'public',
+        latencyPreference: params.latency || 'low',
+        madeForKids: Boolean(params.madeForKids),
+        enableDvr: params.enableDvr !== false,
+        enableAutoStart: params.enableAutoStart !== false,
+        enableAutoStop: params.enableAutoStop !== false,
+      });
+
+      const createdBroadcast = await ytApiRequest('/liveBroadcasts', {
+        method: 'POST',
+        query: { part: 'snippet,status,contentDetails' },
+        body: broadcastBody,
+      });
+      broadcastId = String((createdBroadcast && createdBroadcast.id) || '').trim();
+      if (!broadcastId) {
+        throw new Error('YouTube API did not return a broadcast ID');
+      }
+
+      if (params.categoryId) {
+        await updateYoutubeVideoCategory({
+          broadcastId,
+          title: params.title || 'Live Stream',
+          description: params.description || '',
+          categoryId: params.categoryId,
+        }).catch((err) => debugBridgeCatch('youtube.updateVideoCategory', err));
+      }
     }
 
     await ytApiRequest('/liveBroadcasts/bind', {
@@ -457,6 +479,13 @@ module.exports = function createYoutubeAuthRuntime(ctx) {
       },
     });
 
+    const thumbPath = String(params.thumbnailPath || '').trim();
+    if (thumbPath) {
+      await uploadYoutubeThumbnail(broadcastId, thumbPath).catch((err) =>
+        debugBridgeCatch('youtube.uploadThumbnail', err)
+      );
+    }
+
     const watchUrl = `https://www.youtube.com/watch?v=${broadcastId}`;
     return {
       broadcastId,
@@ -465,6 +494,54 @@ module.exports = function createYoutubeAuthRuntime(ctx) {
       rtmpUrl: ingest.rtmpUrl,
       streamKey: ingest.streamKey,
     };
+  }
+
+  async function updateYoutubeVideoCategory({ broadcastId, title, description, categoryId }) {
+    const body = buildYoutubeVideoCategoryUpdateBody({
+      broadcastId,
+      title,
+      description,
+      categoryId,
+    });
+    return ytApiRequest('/videos', {
+      method: 'PUT',
+      query: { part: 'snippet' },
+      body,
+    });
+  }
+
+  async function uploadYoutubeThumbnail(broadcastId, thumbnailPath) {
+    const cleanPath = String(thumbnailPath || '').trim();
+    if (!cleanPath || !fs.existsSync(cleanPath)) return { uploaded: false };
+    const buf = fs.readFileSync(cleanPath);
+    const mime = detectThumbnailMime(cleanPath, buf);
+    const { accessToken } = await ensureAccessToken();
+    const url = `${YOUTUBE_UPLOAD_BASE}/thumbnails/set?videoId=${encodeURIComponent(
+      String(broadcastId)
+    )}&uploadType=media`;
+    await httpsJsonRequest(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': mime,
+        Accept: 'application/json',
+      },
+      body: buf,
+      timeoutMs: 25000,
+    });
+    return { uploaded: true };
+  }
+
+  async function listUpcomingBroadcasts() {
+    const resp = await ytApiRequest('/liveBroadcasts', {
+      query: {
+        part: 'snippet,status,contentDetails',
+        broadcastStatus: 'upcoming',
+        broadcastType: 'all',
+        maxResults: '15',
+      },
+    });
+    return { broadcasts: normalizeUpcomingBroadcasts(resp) };
   }
 
   async function finishYoutubeBroadcast(broadcastId) {
@@ -494,6 +571,8 @@ module.exports = function createYoutubeAuthRuntime(ctx) {
     logoutYoutube,
     prepareYoutubeBroadcast,
     finishYoutubeBroadcast,
+    listUpcomingBroadcasts,
+    uploadYoutubeThumbnail,
     closeActiveOAuthServer,
   };
 };

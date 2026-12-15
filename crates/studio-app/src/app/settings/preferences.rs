@@ -18,6 +18,9 @@ impl StudioLiteApp {
         let mut open_accounts_from_settings = false;
         let mut start_yt_now = false;
         let mut stop_yt_now = false;
+        let mut pick_yt_thumb_settings = false;
+        let mut clear_yt_thumb_settings = false;
+        let yt_thumb_tex = self.ensure_yt_thumbnail_texture(ctx);
 
         show_studio_modal(
             ctx,
@@ -229,27 +232,47 @@ impl StudioLiteApp {
                                         {
                                             self.save_profile();
                                         }
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("Description")
+                                                .color(TEXT_SECONDARY)
+                                                .size(11.5),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !self.yt_is_live,
+                                                egui::TextEdit::multiline(
+                                                    &mut self.profile.youtube.description,
+                                                )
+                                                .hint_text("YouTube stream description...")
+                                                .desired_rows(2)
+                                                .desired_width(f32::INFINITY),
+                                            )
+                                            .changed()
+                                        {
+                                            self.save_profile();
+                                        }
+                                        ui.add_space(4.0);
                                         ui.horizontal(|ui| {
-                                            egui::ComboBox::from_id_salt("yt_privacy_combo_settings")
-                                                .selected_text(
-                                                    match self.profile.youtube.privacy.as_str() {
-                                                        "unlisted" => "Unlisted",
-                                                        "private" => "Private",
-                                                        _ => "Public",
-                                                    },
-                                                )
-                                                .width(100.0)
+                                            let cur_cat = YOUTUBE_CATEGORIES
+                                                .iter()
+                                                .find(|(id, _)| {
+                                                    *id == self.profile.youtube.category_id.as_str()
+                                                })
+                                                .map_or("Gaming", |(_, name)| *name);
+                                            egui::ComboBox::from_id_salt("yt_cat_combo_settings")
+                                                .selected_text(cur_cat)
+                                                .width(126.0)
                                                 .show_ui(ui, |ui| {
-                                                    for (val, lbl) in [
-                                                        ("public", "Public"),
-                                                        ("unlisted", "Unlisted"),
-                                                        ("private", "Private"),
-                                                    ] {
+                                                    for (cid, cname) in YOUTUBE_CATEGORIES {
                                                         if ui
                                                             .selectable_value(
-                                                                &mut self.profile.youtube.privacy,
-                                                                val.to_string(),
-                                                                lbl,
+                                                                &mut self
+                                                                    .profile
+                                                                    .youtube
+                                                                    .category_id,
+                                                                (*cid).to_string(),
+                                                                *cname,
                                                             )
                                                             .changed()
                                                         {
@@ -257,33 +280,113 @@ impl StudioLiteApp {
                                                         }
                                                     }
                                                 });
-                                            egui::ComboBox::from_id_salt("yt_latency_combo_settings")
-                                                .selected_text(
-                                                    match self.profile.youtube.latency.as_str() {
-                                                        "normal" => "Normal Latency",
-                                                        "ultraLow" => "Ultra-Low Latency",
-                                                        _ => "Low Latency",
-                                                    },
-                                                )
-                                                .width(136.0)
-                                                .show_ui(ui, |ui| {
-                                                    for (val, lbl) in [
-                                                        ("normal", "Normal Latency"),
-                                                        ("low", "Low Latency"),
-                                                        ("ultraLow", "Ultra-Low Latency"),
-                                                    ] {
-                                                        if ui
-                                                            .selectable_value(
-                                                                &mut self.profile.youtube.latency,
-                                                                val.to_string(),
-                                                                lbl,
-                                                            )
-                                                            .changed()
-                                                        {
-                                                            self.save_profile();
-                                                        }
+                                            egui::ComboBox::from_id_salt(
+                                                "yt_privacy_combo_settings",
+                                            )
+                                            .selected_text(
+                                                match self.profile.youtube.privacy.as_str() {
+                                                    "unlisted" => "Unlisted",
+                                                    "private" => "Private",
+                                                    _ => "Public",
+                                                },
+                                            )
+                                            .width(92.0)
+                                            .show_ui(ui, |ui| {
+                                                for (val, lbl) in [
+                                                    ("public", "Public"),
+                                                    ("unlisted", "Unlisted"),
+                                                    ("private", "Private"),
+                                                ] {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.profile.youtube.privacy,
+                                                            val.to_string(),
+                                                            lbl,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.save_profile();
                                                     }
-                                                });
+                                                }
+                                            });
+                                            egui::ComboBox::from_id_salt(
+                                                "yt_latency_combo_settings",
+                                            )
+                                            .selected_text(
+                                                match self.profile.youtube.latency.as_str() {
+                                                    "normal" => "Normal",
+                                                    "ultraLow" => "Ultra-Low",
+                                                    _ => "Low Latency",
+                                                },
+                                            )
+                                            .width(104.0)
+                                            .show_ui(ui, |ui| {
+                                                for (val, lbl) in [
+                                                    ("normal", "Normal"),
+                                                    ("low", "Low Latency"),
+                                                    ("ultraLow", "Ultra-Low"),
+                                                ] {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.profile.youtube.latency,
+                                                            val.to_string(),
+                                                            lbl,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        self.save_profile();
+                                                    }
+                                                }
+                                            });
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if let Some(tid) = yt_thumb_tex {
+                                                ui.image((tid, Vec2::new(80.0, 45.0)));
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !self.yt_is_live,
+                                                    egui::Button::new("Thumbnail..."),
+                                                )
+                                                .clicked()
+                                            {
+                                                pick_yt_thumb_settings = true;
+                                            }
+                                            if !self.profile.youtube.thumbnail_path.is_empty()
+                                                && ui
+                                                    .add_enabled(
+                                                        !self.yt_is_live,
+                                                        egui::Button::new("Clear"),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                clear_yt_thumb_settings = true;
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !self.yt_is_live,
+                                                    egui::Checkbox::new(
+                                                        &mut self.profile.youtube.made_for_kids,
+                                                        "Kids",
+                                                    ),
+                                                )
+                                                .changed()
+                                            {
+                                                self.save_profile();
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !self.yt_is_live,
+                                                    egui::Checkbox::new(
+                                                        &mut self.profile.youtube.enable_dvr,
+                                                        "DVR",
+                                                    ),
+                                                )
+                                                .changed()
+                                            {
+                                                self.save_profile();
+                                            }
                                         });
                                     }
                                     YoutubeAuthMode::StreamKey => {
@@ -955,6 +1058,14 @@ impl StudioLiteApp {
         }
         if stop_yt_now {
             self.stop_youtube_stream();
+        }
+        if pick_yt_thumb_settings {
+            self.spawn_youtube_thumbnail_picker();
+        }
+        if clear_yt_thumb_settings {
+            self.profile.youtube.thumbnail_path.clear();
+            self.yt_thumb_preview = None;
+            self.save_profile();
         }
         if open_hub {
             self.hub.open = true;

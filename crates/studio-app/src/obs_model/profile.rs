@@ -35,6 +35,26 @@ impl Default for DockLayout {
     }
 }
 
+pub const YOUTUBE_CATEGORIES: &[(&str, &str)] = &[
+    ("20", "Gaming"),
+    ("24", "Entertainment"),
+    ("22", "People & Blogs"),
+    ("10", "Music"),
+    ("17", "Sports"),
+    ("23", "Comedy"),
+    ("27", "Education"),
+    ("28", "Science & Technology"),
+    ("25", "News & Politics"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YoutubeBroadcastItem {
+    pub id: String,
+    pub title: String,
+    pub privacy_status: String,
+    pub scheduled_start_time: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum YoutubeAuthMode {
     #[default]
@@ -54,6 +74,10 @@ fn default_youtube_latency() -> String {
     "low".into()
 }
 
+fn default_youtube_category_id() -> String {
+    "20".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct YoutubeStreamSettings {
     #[serde(default)]
@@ -68,10 +92,26 @@ pub struct YoutubeStreamSettings {
     pub sync_title_with_tiktok: bool,
     #[serde(default)]
     pub custom_title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_youtube_category_id")]
+    pub category_id: String,
     #[serde(default = "default_youtube_privacy")]
     pub privacy: String,
     #[serde(default = "default_youtube_latency")]
     pub latency: String,
+    #[serde(default)]
+    pub made_for_kids: bool,
+    #[serde(default = "default_true")]
+    pub enable_dvr: bool,
+    #[serde(default = "default_true")]
+    pub enable_auto_start: bool,
+    #[serde(default = "default_true")]
+    pub enable_auto_stop: bool,
+    #[serde(default)]
+    pub thumbnail_path: String,
+    #[serde(default)]
+    pub existing_broadcast_id: String,
     #[serde(default)]
     pub last_channel_title: String,
     #[serde(default)]
@@ -87,8 +127,16 @@ impl Default for YoutubeStreamSettings {
             stream_key: String::new(),
             sync_title_with_tiktok: true,
             custom_title: String::new(),
+            description: String::new(),
+            category_id: default_youtube_category_id(),
             privacy: default_youtube_privacy(),
             latency: default_youtube_latency(),
+            made_for_kids: false,
+            enable_dvr: true,
+            enable_auto_start: true,
+            enable_auto_stop: true,
+            thumbnail_path: String::new(),
+            existing_broadcast_id: String::new(),
             last_channel_title: String::new(),
             last_channel_handle: String::new(),
         }
