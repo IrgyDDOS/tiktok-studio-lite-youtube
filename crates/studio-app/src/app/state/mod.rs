@@ -177,6 +177,10 @@ pub(in crate::app) enum WorkerMsg {
         filter_id: String,
         path: String,
     },
+    TransitionFilePicked {
+        for_luma: bool,
+        path: String,
+    },
     RecordFolderPicked(String),
     AlertSoundPicked {
         kind: LiveFeedKind,

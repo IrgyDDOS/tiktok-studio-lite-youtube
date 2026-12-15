@@ -85,9 +85,12 @@ pub(in crate::app) fn show_studio_modal(
     }
     let title_str = title.into();
     let screen = ctx.screen_rect();
+    let max_w = (screen.width() - 32.0).max(width.min(360.0));
+    let max_h = (screen.height() - 40.0).max(320.0);
+    let default_w = width.min(max_w);
     let default_pos = Pos2::new(
-        (screen.center().x - width * 0.5).max(16.0),
-        (screen.center().y - 170.0).max(24.0),
+        (screen.center().x - default_w * 0.5).max(16.0),
+        (screen.center().y - 240.0).max(20.0),
     );
     let mut keep_open = *open;
 
@@ -95,10 +98,13 @@ pub(in crate::app) fn show_studio_modal(
         .id(Id::new(id))
         .title_bar(false)
         .collapsible(false)
-        .resizable(false)
+        .resizable(true)
         .movable(true)
         .default_pos(default_pos)
-        .fixed_size(Vec2::new(width, 0.0))
+        .default_width(default_w)
+        .min_width(width.min(340.0))
+        .max_width(max_w)
+        .max_height(max_h)
         .frame(
             egui::Frame::NONE
                 .fill(BG_DOCK)
@@ -112,7 +118,8 @@ pub(in crate::app) fn show_studio_modal(
                 }),
         )
         .show(ctx, |ui| {
-            ui.set_width(width);
+            let modal_w = ui.available_width().max(width.min(340.0));
+            ui.set_min_width(modal_w);
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
 
             // Integrated studio header bar
@@ -126,7 +133,7 @@ pub(in crate::app) fn show_studio_modal(
                 })
                 .inner_margin(Margin::symmetric(14, 9))
                 .show(ui, |ui| {
-                    ui.set_width((width - 28.0).max(160.0));
+                    ui.set_width((modal_w - 28.0).max(160.0));
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0;
                         if let Some(ic) = icon {
@@ -168,7 +175,7 @@ pub(in crate::app) fn show_studio_modal(
             );
 
             // Padded modal body
-            let inner_w = (width - 32.0).max(180.0);
+            let inner_w = (modal_w - 32.0).max(180.0);
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(16, 14))
                 .show(ui, |ui| {

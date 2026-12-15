@@ -368,6 +368,34 @@ impl StudioLiteApp {
         });
     }
 
+    pub(in crate::app) fn spawn_native_transition_file_picker(&self, for_luma: bool) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let filter = if for_luma {
+                "Luma Matte Images (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp|All files (*.*)|*.*"
+            } else {
+                "Stinger Videos (*.webm;*.mov;*.mp4;*.mkv;*.gif;*.avi)|*.webm;*.mov;*.mp4;*.mkv;*.gif;*.avi|All files (*.*)|*.*"
+            };
+            let ps_cmd = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = '{filter}'; if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
+            );
+            let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
+            studio_core::hide_console_window(&mut cmd);
+            if let Ok(out) = cmd
+                .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", &ps_cmd])
+                .output()
+            {
+                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    let _ = tx.send(WorkerMsg::TransitionFilePicked {
+                        for_luma,
+                        path: picked,
+                    });
+                }
+            }
+        });
+    }
+
     pub(in crate::app) fn spawn_native_record_folder_picker(&self) {
         let tx = self.tx.clone();
         thread::spawn(move || {

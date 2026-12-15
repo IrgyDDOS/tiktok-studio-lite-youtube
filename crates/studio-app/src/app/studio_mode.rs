@@ -1261,6 +1261,15 @@ impl StudioLiteApp {
                         self.mark_scene_dirty();
                     }
                 }
+                WorkerMsg::TransitionFilePicked { for_luma, path } => {
+                    if for_luma {
+                        self.profile.transition.luma_path = path;
+                    } else {
+                        self.profile.transition.stinger_path = path;
+                    }
+                    self.save_profile();
+                    self.apply_scene_transition_to_bridge();
+                }
                 WorkerMsg::RecordFolderPicked(folder) => {
                     self.profile.record_output_dir = folder;
                     self.save_profile();

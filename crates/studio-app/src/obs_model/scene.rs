@@ -859,6 +859,15 @@ pub struct SyncedLayerInfo {
     pub method: String,
 }
 
+pub const TRANSITION_EASINGS: &[(i32, &str)] = &[
+    (3, "Ease In-Out Sine"),
+    (0, "Linear"),
+    (9, "Ease In-Out Cubic"),
+    (24, "Ease In-Out Back"),
+    (27, "Ease In-Out Elastic"),
+    (30, "Ease In-Out Bounce"),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SceneTransitionKind {
     Cut,
@@ -867,6 +876,9 @@ pub enum SceneTransitionKind {
     Slide,
     Swipe,
     FadeToColor,
+    Stinger,
+    LumaWipe,
+    Move,
 }
 
 impl SceneTransitionKind {
@@ -877,6 +889,9 @@ impl SceneTransitionKind {
             Self::Slide => "slide",
             Self::Swipe => "swipe",
             Self::FadeToColor => "fade_to_color",
+            Self::Stinger => "stinger",
+            Self::LumaWipe => "luma_wipe",
+            Self::Move => "move",
         }
     }
 
@@ -887,15 +902,21 @@ impl SceneTransitionKind {
             Self::Slide => "Slide",
             Self::Swipe => "Swipe",
             Self::FadeToColor => "Fade to Color",
+            Self::Stinger => "Stinger (Custom Video)",
+            Self::LumaWipe => "Luma Wipe (Custom Matte)",
+            Self::Move => "Move",
         }
     }
 
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::Cut,
         Self::Fade,
         Self::Slide,
         Self::Swipe,
         Self::FadeToColor,
+        Self::Stinger,
+        Self::LumaWipe,
+        Self::Move,
     ];
 }
 
@@ -909,10 +930,40 @@ pub struct SceneTransitionConfig {
     pub direction: i32,
     #[serde(default)]
     pub color: [u8; 4],
+    #[serde(default)]
+    pub stinger_path: String,
+    #[serde(default = "default_stinger_point")]
+    pub stinger_point: f32,
+    #[serde(default)]
+    pub luma_path: String,
+    #[serde(default)]
+    pub luma_invert: bool,
+    #[serde(default = "default_luma_softness")]
+    pub luma_softness: f32,
+    #[serde(default = "default_move_type")]
+    pub move_type: i32,
+    #[serde(default = "default_transition_easing")]
+    pub easing: i32,
 }
 
 fn default_transition_ms() -> u32 {
     300
+}
+
+fn default_stinger_point() -> f32 {
+    0.5
+}
+
+fn default_luma_softness() -> f32 {
+    0.1
+}
+
+fn default_move_type() -> i32 {
+    1
+}
+
+fn default_transition_easing() -> i32 {
+    3
 }
 
 impl Default for SceneTransitionConfig {
@@ -922,6 +973,13 @@ impl Default for SceneTransitionConfig {
             duration_ms: 300,
             direction: 0,
             color: [0, 0, 0, 255],
+            stinger_path: String::new(),
+            stinger_point: default_stinger_point(),
+            luma_path: String::new(),
+            luma_invert: false,
+            luma_softness: default_luma_softness(),
+            move_type: default_move_type(),
+            easing: default_transition_easing(),
         }
     }
 }
@@ -975,12 +1033,27 @@ pub fn compute_transition_composite(
             to: Some(full(1.0)),
             overlay_color: None,
         },
-        SceneTransitionKind::Fade => {
+        SceneTransitionKind::Fade | SceneTransitionKind::LumaWipe => {
             let p = ease_in_out_sine(raw);
             TransitionComposite {
                 from: Some(full(1.0)),
                 to: Some(full(p)),
                 overlay_color: None,
+            }
+        }
+        SceneTransitionKind::Stinger => {
+            if raw < 0.5 {
+                TransitionComposite {
+                    from: Some(full(1.0)),
+                    to: None,
+                    overlay_color: None,
+                }
+            } else {
+                TransitionComposite {
+                    from: None,
+                    to: Some(full(1.0)),
+                    overlay_color: None,
+                }
             }
         }
         SceneTransitionKind::FadeToColor => {
@@ -1001,7 +1074,7 @@ pub fn compute_transition_composite(
                 }
             }
         }
-        SceneTransitionKind::Slide => {
+        SceneTransitionKind::Slide | SceneTransitionKind::Move => {
             let p = ease_in_out_sine(raw);
             let w = stage.width();
             let h = stage.height();

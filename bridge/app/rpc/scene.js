@@ -244,7 +244,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
 
         const durMs = Math.max(
           50,
-          Math.min(5000, Math.round(Number(state.activeTransitionConfig?.durationMs) || 300))
+          Math.min(10000, Math.round(Number(state.activeTransitionConfig?.durationMs) || 300))
         );
         pendingSceneSwitchTransition = {
           newSceneId,

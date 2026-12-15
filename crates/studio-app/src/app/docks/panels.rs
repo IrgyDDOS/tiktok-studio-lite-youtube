@@ -1206,74 +1206,23 @@ impl StudioLiteApp {
         let w = body_rect.width();
 
         let mut changed = false;
-        egui::ComboBox::from_id_salt("obs_scene_transition_combo")
-            .selected_text(self.profile.transition.kind.label())
-            .width(w)
-            .show_ui(&mut body_ui, |ui| {
-                for kind in SceneTransitionKind::ALL {
-                    if ui
-                        .selectable_value(&mut self.profile.transition.kind, kind, kind.label())
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                }
-            });
+        let mut pick_transition_file: Option<bool> = None;
 
-        body_ui.horizontal(|ui| {
-            ui.label(RichText::new("Duration").color(TEXT_SECONDARY).size(11.5));
-            let is_cut = self.profile.transition.kind == SceneTransitionKind::Cut;
-            let dur_w = (w - 58.0).max(64.0);
-            if ui
-                .add_enabled_ui(!is_cut, |ui| {
-                    ui.add_sized(
-                        [dur_w, 22.0],
-                        egui::DragValue::new(&mut self.profile.transition.duration_ms)
-                            .range(50..=5000)
-                            .speed(25)
-                            .suffix(" ms"),
-                    )
-                })
-                .inner
-                .changed()
-            {
-                changed = true;
-            }
-        });
-
-        if self.profile.transition.kind == SceneTransitionKind::FadeToColor {
-            body_ui.horizontal(|ui| {
-                ui.label(RichText::new("Color").color(TEXT_SECONDARY).size(11.5));
-                if ui
-                    .color_edit_button_srgba_unmultiplied(&mut self.profile.transition.color)
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
-        }
-
-        if matches!(
-            self.profile.transition.kind,
-            SceneTransitionKind::Slide | SceneTransitionKind::Swipe
-        ) {
-            let dir_labels = ["Left", "Right", "Up", "Down"];
-            let cur_dir = dir_labels
-                .get(self.profile.transition.direction as usize)
-                .copied()
-                .unwrap_or("Left");
-            body_ui.horizontal(|ui| {
-                ui.label(RichText::new("Direction").color(TEXT_SECONDARY).size(11.5));
-                egui::ComboBox::from_id_salt("obs_trans_dir_combo")
-                    .selected_text(cur_dir)
-                    .width((w - 64.0).max(60.0))
+        egui::ScrollArea::vertical()
+            .id_salt("obs_scene_transitions_scroll")
+            .max_height(body_rect.height())
+            .show(&mut body_ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                egui::ComboBox::from_id_salt("obs_scene_transition_combo")
+                    .selected_text(self.profile.transition.kind.label())
+                    .width((w - 4.0).max(80.0))
                     .show_ui(ui, |ui| {
-                        for (i, lbl) in dir_labels.iter().enumerate() {
+                        for kind in SceneTransitionKind::ALL {
                             if ui
                                 .selectable_value(
-                                    &mut self.profile.transition.direction,
-                                    i as i32,
-                                    *lbl,
+                                    &mut self.profile.transition.kind,
+                                    kind,
+                                    kind.label(),
                                 )
                                 .changed()
                             {
@@ -1281,9 +1230,255 @@ impl StudioLiteApp {
                             }
                         }
                     });
-            });
-        }
 
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Duration").color(TEXT_SECONDARY).size(11.5));
+                    let is_cut = self.profile.transition.kind == SceneTransitionKind::Cut;
+                    let dur_w = (w - 64.0).max(60.0);
+                    if ui
+                        .add_enabled_ui(!is_cut, |ui| {
+                            ui.add_sized(
+                                [dur_w, 22.0],
+                                egui::DragValue::new(&mut self.profile.transition.duration_ms)
+                                    .range(50..=10_000)
+                                    .speed(25)
+                                    .suffix(" ms"),
+                            )
+                        })
+                        .inner
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+
+                if self.profile.transition.kind == SceneTransitionKind::FadeToColor {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Color").color(TEXT_SECONDARY).size(11.5));
+                        if ui
+                            .color_edit_button_srgba_unmultiplied(
+                                &mut self.profile.transition.color,
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                }
+
+                if self.profile.transition.kind == SceneTransitionKind::Stinger {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new("Browse Video...").size(11.0))
+                            .on_hover_text("Select Stinger video (.webm, .mov, .mp4, .gif)")
+                            .clicked()
+                        {
+                            pick_transition_file = Some(false);
+                        }
+                        if !self.profile.transition.stinger_path.is_empty()
+                            && ui.small_button("Clear").clicked()
+                        {
+                            self.profile.transition.stinger_path.clear();
+                            changed = true;
+                        }
+                    });
+                    let fname = if self.profile.transition.stinger_path.is_empty() {
+                        "No video selected".to_string()
+                    } else {
+                        Path::new(&self.profile.transition.stinger_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&self.profile.transition.stinger_path)
+                            .to_string()
+                    };
+                    ui.label(
+                        RichText::new(fname)
+                            .color(if self.profile.transition.stinger_path.is_empty() {
+                                STATE_AMBER
+                            } else {
+                                TEXT_MUTED
+                            })
+                            .size(10.5),
+                    );
+                    let mut pct = (self.profile.transition.stinger_point * 100.0)
+                        .round()
+                        .clamp(5.0, 95.0);
+                    let point_ms = ((self.profile.transition.duration_ms as f32) * (pct / 100.0))
+                        .round() as u32;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Cut at").color(TEXT_SECONDARY).size(11.0));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut pct)
+                                    .range(5.0..=95.0)
+                                    .speed(1.0)
+                                    .suffix("%"),
+                            )
+                            .on_hover_text("Transition cut point when stinger covers screen")
+                            .changed()
+                        {
+                            self.profile.transition.stinger_point = pct / 100.0;
+                            changed = true;
+                        }
+                        ui.label(
+                            RichText::new(format!("({point_ms} ms)"))
+                                .color(TEXT_MUTED)
+                                .size(10.5),
+                        );
+                    });
+                }
+
+                if self.profile.transition.kind == SceneTransitionKind::LumaWipe {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new("Browse Matte...").size(11.0))
+                            .on_hover_text("Select grayscale Luma Wipe image (.png, .jpg)")
+                            .clicked()
+                        {
+                            pick_transition_file = Some(true);
+                        }
+                        if !self.profile.transition.luma_path.is_empty()
+                            && ui.small_button("Clear").clicked()
+                        {
+                            self.profile.transition.luma_path.clear();
+                            changed = true;
+                        }
+                    });
+                    let fname = if self.profile.transition.luma_path.is_empty() {
+                        "No matte image selected".to_string()
+                    } else {
+                        Path::new(&self.profile.transition.luma_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&self.profile.transition.luma_path)
+                            .to_string()
+                    };
+                    ui.label(
+                        RichText::new(fname)
+                            .color(if self.profile.transition.luma_path.is_empty() {
+                                STATE_AMBER
+                            } else {
+                                TEXT_MUTED
+                            })
+                            .size(10.5),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Soft").color(TEXT_SECONDARY).size(11.0));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.profile.transition.luma_softness)
+                                    .range(0.0..=1.0)
+                                    .speed(0.02)
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.profile.transition.luma_invert, "Invert")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                }
+
+                if self.profile.transition.kind == SceneTransitionKind::Move {
+                    let move_labels = [(1, "Slide"), (2, "Scale"), (3, "Fade")];
+                    let cur_move = move_labels
+                        .iter()
+                        .find(|(id, _)| *id == self.profile.transition.move_type)
+                        .map_or("Slide", |(_, lbl)| *lbl);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Style").color(TEXT_SECONDARY).size(11.5));
+                        egui::ComboBox::from_id_salt("obs_trans_move_style_combo")
+                            .selected_text(cur_move)
+                            .width((w - 58.0).max(60.0))
+                            .show_ui(ui, |ui| {
+                                for (val, lbl) in move_labels {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.profile.transition.move_type,
+                                            val,
+                                            lbl,
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                }
+
+                if matches!(
+                    self.profile.transition.kind,
+                    SceneTransitionKind::Slide
+                        | SceneTransitionKind::Swipe
+                        | SceneTransitionKind::Move
+                ) {
+                    let dir_labels = ["Left", "Right", "Up", "Down"];
+                    let cur_dir = dir_labels
+                        .get(self.profile.transition.direction as usize)
+                        .copied()
+                        .unwrap_or("Left");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Direction").color(TEXT_SECONDARY).size(11.5));
+                        egui::ComboBox::from_id_salt("obs_trans_dir_combo")
+                            .selected_text(cur_dir)
+                            .width((w - 68.0).max(60.0))
+                            .show_ui(ui, |ui| {
+                                for (i, lbl) in dir_labels.iter().enumerate() {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.profile.transition.direction,
+                                            i as i32,
+                                            *lbl,
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                }
+
+                if !matches!(
+                    self.profile.transition.kind,
+                    SceneTransitionKind::Cut | SceneTransitionKind::Stinger
+                ) {
+                    let cur_ease = TRANSITION_EASINGS
+                        .iter()
+                        .find(|(id, _)| *id == self.profile.transition.easing)
+                        .map_or("Ease In-Out Sine", |(_, lbl)| *lbl);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Easing").color(TEXT_SECONDARY).size(11.5));
+                        egui::ComboBox::from_id_salt("obs_trans_easing_combo")
+                            .selected_text(cur_ease)
+                            .width((w - 58.0).max(60.0))
+                            .show_ui(ui, |ui| {
+                                for (eid, elbl) in TRANSITION_EASINGS {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.profile.transition.easing,
+                                            *eid,
+                                            *elbl,
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                }
+            });
+
+        if let Some(for_luma) = pick_transition_file {
+            self.spawn_native_transition_file_picker(for_luma);
+        }
         if changed {
             self.save_profile();
             self.apply_scene_transition_to_bridge();

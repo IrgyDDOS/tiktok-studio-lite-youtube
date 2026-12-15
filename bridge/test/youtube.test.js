@@ -29,6 +29,7 @@ const {
   redactYoutubeStreamKey,
   resolveVideoEncoder,
   resolveAudioEncoder,
+  buildCanvasTransitionFilterPayload,
 } = require('../app/protocol_core.js');
 
 const createYoutubeRpcHandlers = require('../app/rpc/youtube.js');
@@ -408,4 +409,44 @@ test('youtubeAuth runtime persists OAuth client config in userDataDir', () => {
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('buildCanvasTransitionFilterPayload supports Stinger, Luma Wipe, Move, and custom easing', () => {
+  assert.equal(buildCanvasTransitionFilterPayload({ kind: 'stinger', filePath: '' }), null);
+  const stinger = buildCanvasTransitionFilterPayload({
+    kind: 'stinger',
+    durationMs: 1800,
+    filePath: 'C:/fx/stinger.webm',
+    middleProgress: 0.4,
+  });
+  assert.equal(stinger.canvasFilter.transitionFilter.transitionType, 3);
+  assert.equal(stinger.canvasFilter.transitionFilter.durationMs, 1800);
+  assert.equal(stinger.canvasFilter.transitionFilter.cartoonTransition.filePath, 'C:/fx/stinger.webm');
+  assert.equal(stinger.canvasFilter.transitionFilter.cartoonTransition.middleProgress, 0.4);
+
+  assert.equal(buildCanvasTransitionFilterPayload({ kind: 'luma_wipe', filePath: '' }), null);
+  const luma = buildCanvasTransitionFilterPayload({
+    kind: 'luma_wipe',
+    durationMs: 700,
+    filePath: 'C:/fx/wipe.png',
+    invert: true,
+    softness: 0.25,
+    easing: 9,
+  });
+  assert.equal(luma.canvasFilter.transitionFilter.transitionType, 6);
+  assert.equal(luma.canvasFilter.transitionFilter.luminanceWideTransition.invert, true);
+  assert.equal(luma.canvasFilter.transitionFilter.luminanceWideTransition.softness, 0.25);
+  assert.equal(luma.canvasFilter.transitionFilter.luminanceWideTransition.function, 9);
+
+  const mv = buildCanvasTransitionFilterPayload({
+    kind: 'move',
+    durationMs: 500,
+    direction: 2,
+    moveType: 2,
+    easing: 24,
+  });
+  assert.equal(mv.canvasFilter.transitionFilter.transitionType, 7);
+  assert.equal(mv.canvasFilter.transitionFilter.moveTransition.moveTransitionInfo.moveType, 2);
+  assert.equal(mv.canvasFilter.transitionFilter.moveTransition.moveTransitionInfo.moveInFromDirection, 2);
+  assert.equal(mv.canvasFilter.transitionFilter.moveTransition.moveTransitionInfo.moveInFunction, 24);
 });

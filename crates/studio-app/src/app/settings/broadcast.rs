@@ -18,17 +18,20 @@ impl StudioLiteApp {
         let mut picked_tag: Option<(String, String)> = None;
         let yt_thumb_tex = self.ensure_yt_thumbnail_texture(ctx);
 
+        let scroll_max_h = (ctx.screen_rect().height() - 165.0).clamp(320.0, 620.0);
         show_studio_modal(
             ctx,
             "obs_manage_broadcast_modal",
             "Manage Broadcast",
             None,
-            510.0,
+            540.0,
             &mut open,
             |ui, inner_w| {
                 egui::ScrollArea::vertical()
                     .id_salt("obs_manage_broadcast_scroll")
-                    .max_height(480.0)
+                    .min_scrolled_height(scroll_max_h.min(460.0))
+                    .max_height(scroll_max_h)
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                 ui.label(
                     RichText::new("TikTok Broadcast")

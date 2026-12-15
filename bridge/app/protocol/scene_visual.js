@@ -994,10 +994,27 @@ function buildFavCreateParam(layer = {}) {
 
 // Verified against 71972.3e6d1e71.js (STREAM_RECORD_FFMPEG = 2, START_RECORD = 1)
 
-function buildCanvasTransitionFilterPayload({ kind = 'cut', durationMs = 300, direction = 0, color = 0 } = {}) {
+function buildCanvasTransitionFilterPayload({
+  kind = 'cut',
+  durationMs = 300,
+  direction = 0,
+  color = 0,
+  filePath = '',
+  middleProgress = 0.5,
+  invert = false,
+  softness = 0.1,
+  moveType = 1,
+  easing = 3,
+} = {}) {
   const norm = String(kind || 'cut').trim().toLowerCase();
-  const dur = Math.max(50, Math.min(5000, Math.round(Number(durationMs) || 300)));
+  const dur = Math.max(50, Math.min(10000, Math.round(Number(durationMs) || 300)));
   const dir = [0, 1, 2, 3].includes(Number(direction)) ? Number(direction) : 0;
+  const fnRaw = Number(easing);
+  const easingFn = Number.isFinite(fnRaw) && fnRaw >= 0 && fnRaw <= 30 ? Math.round(fnRaw) : 3;
+  const midRaw = Number(middleProgress);
+  const mid = Number.isFinite(midRaw) ? Math.max(0.05, Math.min(0.95, midRaw)) : 0.5;
+  const cleanFile = String(filePath || '').trim();
+
   if (norm === 'cut' || norm === 'none') {
     return null;
   }
@@ -1009,7 +1026,7 @@ function buildCanvasTransitionFilterPayload({ kind = 'cut', durationMs = 300, di
         transitionFilter: {
           transitionType: 4, // TRANSITION_TYPE_FADE
           durationMs: dur,
-          fadeTransition: { function: 3 },
+          fadeTransition: { function: easingFn },
         },
       },
     };
@@ -1022,7 +1039,7 @@ function buildCanvasTransitionFilterPayload({ kind = 'cut', durationMs = 300, di
         transitionFilter: {
           transitionType: 1, // TRANSITION_TYPE_SLIDE
           durationMs: dur,
-          slideTransition: { direction: dir, function: 3 },
+          slideTransition: { direction: dir, function: easingFn },
         },
       },
     };
@@ -1035,7 +1052,7 @@ function buildCanvasTransitionFilterPayload({ kind = 'cut', durationMs = 300, di
         transitionFilter: {
           transitionType: 2, // TRANSITION_TYPE_SWIPE
           durationMs: dur,
-          swipeTransition: { direction: dir, swipeType: 0, function: 3 },
+          swipeTransition: { direction: dir, swipeType: 0, function: easingFn },
         },
       },
     };
@@ -1051,7 +1068,70 @@ function buildCanvasTransitionFilterPayload({ kind = 'cut', durationMs = 300, di
           fade2colorTransition: {
             color: Math.max(0, Math.min(0xffffff, Math.round(Number(color) || 0))),
             middleProgress: 0.5,
-            function: 3,
+            function: easingFn,
+          },
+        },
+      },
+    };
+  }
+  if (norm === 'stinger' || norm === 'cartoon') {
+    if (!cleanFile) return null;
+    return {
+      filterType: 1,
+      canvasFilter: {
+        enable: true,
+        transitionFilter: {
+          transitionType: 3, // TRANSITION_TYPE_CARTOON (video/animated stinger overlay)
+          durationMs: dur,
+          cartoonTransition: {
+            filePath: cleanFile,
+            middleProgress: mid,
+          },
+        },
+      },
+    };
+  }
+  if (norm === 'luma_wipe' || norm === 'luminance_wide' || norm === 'luma') {
+    if (!cleanFile) return null;
+    const softRaw = Number(softness);
+    const soft = Number.isFinite(softRaw) ? Math.max(0.0, Math.min(1.0, softRaw)) : 0.1;
+    return {
+      filterType: 1,
+      canvasFilter: {
+        enable: true,
+        transitionFilter: {
+          transitionType: 6, // TRANSITION_TYPE_LUMINANCE_WIDE (Luma Wipe matte)
+          durationMs: dur,
+          luminanceWideTransition: {
+            filePath: cleanFile,
+            invert: Boolean(invert),
+            softness: soft,
+            function: easingFn,
+          },
+        },
+      },
+    };
+  }
+  if (norm === 'move') {
+    const mt = [1, 2, 3].includes(Number(moveType)) ? Number(moveType) : 1; // 1=SLIDE, 2=SCALE, 3=FADE
+    return {
+      filterType: 1,
+      canvasFilter: {
+        enable: true,
+        transitionFilter: {
+          transitionType: 7, // TRANSITION_TYPE_MOVE
+          durationMs: dur,
+          moveTransition: {
+            middleProgress: 0.5,
+            matchedLayerIds: [],
+            moveTransitionInfo: {
+              moveType: mt,
+              moveInFromDirection: dir,
+              moveOutToDirection: dir,
+              moveInFunction: easingFn,
+              moveOutFunction: easingFn,
+              moveToFunction: easingFn,
+            },
           },
         },
       },

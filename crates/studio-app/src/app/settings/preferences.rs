@@ -64,11 +64,15 @@ impl StudioLiteApp {
                     ui.separator();
                     ui.vertical(|ui| {
                         ui.set_min_width(400.0);
+                        let settings_scroll_h =
+                            (ctx.screen_rect().height() - 190.0).clamp(320.0, 560.0);
                         match self.settings_tab {
                             SettingsTab::Stream => {
                                 egui::ScrollArea::vertical()
                                     .id_salt("obs_settings_stream_scroll")
-                                    .max_height(420.0)
+                                    .min_scrolled_height(settings_scroll_h.min(420.0))
+                                    .max_height(settings_scroll_h)
+                                    .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                 ui.label(RichText::new("Title").color(TEXT_SECONDARY).size(12.0));
                                 if ui

@@ -933,11 +933,22 @@ impl StudioLiteApp {
     pub(in crate::app) fn transition_bridge_json(&self) -> Value {
         let tr = &self.profile.transition;
         let rgb = ((tr.color[0] as u32) << 16) | ((tr.color[1] as u32) << 8) | (tr.color[2] as u32);
+        let file_path = match tr.kind {
+            SceneTransitionKind::Stinger => tr.stinger_path.trim(),
+            SceneTransitionKind::LumaWipe => tr.luma_path.trim(),
+            _ => "",
+        };
         json!({
             "kind": tr.kind.bridge_key(),
             "durationMs": tr.duration_ms,
             "direction": tr.direction,
             "color": rgb,
+            "filePath": file_path,
+            "middleProgress": tr.stinger_point.clamp(0.05, 0.95),
+            "invert": tr.luma_invert,
+            "softness": tr.luma_softness.clamp(0.0, 1.0),
+            "moveType": tr.move_type,
+            "easing": tr.easing,
         })
     }
 
@@ -1001,7 +1012,7 @@ impl StudioLiteApp {
         let now = Instant::now();
         self.active_transition = Some(ActiveTransitionAnim {
             kind: tr.kind,
-            duration_ms: tr.duration_ms.clamp(50, 5000),
+            duration_ms: tr.duration_ms.clamp(50, 10_000),
             direction: tr.direction,
             color: tr.color,
             target_program,
