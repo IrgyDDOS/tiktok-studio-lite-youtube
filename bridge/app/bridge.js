@@ -1183,6 +1183,9 @@ function recordAppliedVisualUniAttr(entry, uniAttr) {
   if (!entry) return;
   const rt = entry.visualId ? state.visualRuntimeState.get(entry.visualId) : null;
   entry.customUniAttrApplied = true;
+  if (uniAttr) {
+    entry.lastAppliedUniAttr = uniAttr;
+  }
   entry.lastAppliedRawWidth = Math.round(
     Number(uniAttr && uniAttr.size && uniAttr.size.x) || Number(entry.sourceWidth) || 0
   );

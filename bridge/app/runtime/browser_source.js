@@ -131,6 +131,57 @@ const TRANSPARENT_1X1_PNG = Buffer.from(
   'base64'
 );
 
+function buildTransparentPngSync(width, height) {
+  try {
+    const w = Math.max(1, Math.min(1920, Math.round(Number(width) || 1)));
+    const h = Math.max(1, Math.min(1920, Math.round(Number(height) || 1)));
+    if (w <= 1 && h <= 1) return TRANSPARENT_1X1_PNG;
+    const raw = Buffer.alloc((w * 4 + 1) * h, 0);
+    const compressed = zlib.deflateSync(raw, { level: 1 });
+    const ihdrData = Buffer.allocUnsafe(13);
+    ihdrData.writeUInt32BE(w, 0);
+    ihdrData.writeUInt32BE(h, 4);
+    ihdrData[8] = 8;
+    ihdrData[9] = 6;
+    ihdrData[10] = 0;
+    ihdrData[11] = 0;
+    ihdrData[12] = 0;
+    return Buffer.concat([PNG_SIG, makePngChunk('IHDR', ihdrData), makePngChunk('IDAT', compressed), PNG_IEND]);
+  } catch {
+    return TRANSPARENT_1X1_PNG;
+  }
+}
+
+// Electron Windows OSR capturePage() often composites transparent pages onto solid white #FFFFFF
+// even when HTML/CSS is transparent. Detect frames with zero transparency and dominant white backdrop.
+function isOpaqueWhiteBackdropCaptureBgra(bgra, width, height) {
+  if (!bgra || width < 32 || height < 32 || bgra.length < width * height * 4) return false;
+  let total = 0;
+  let whiteOpaque = 0;
+  let hasTransparent = false;
+  const stepX = Math.max(1, Math.floor(width / 48));
+  const stepY = Math.max(1, Math.floor(height / 48));
+  for (let y = 0; y < height; y += stepY) {
+    const row = y * width;
+    for (let x = 0; x < width; x += stepX) {
+      const idx = (row + x) * 4;
+      const b = bgra[idx];
+      const g = bgra[idx + 1];
+      const r = bgra[idx + 2];
+      const a = bgra[idx + 3];
+      total += 1;
+      if (a < 250) {
+        hasTransparent = true;
+        return false;
+      }
+      if (r >= 250 && g >= 250 && b >= 250) {
+        whiteOpaque += 1;
+      }
+    }
+  }
+  return !hasTransparent && total > 0 && whiteOpaque * 100 >= total * 50;
+}
+
 function destroyBrowserSource(clientId, options = {}) {
   const deleteFiles = Boolean(options && options.deleteFiles);
   const rec = state.browserWindows.get(clientId);
@@ -151,6 +202,11 @@ function destroyBrowserSource(clientId, options = {}) {
     if (rec.readyTimer) {
       clearTimeout(rec.readyTimer);
       rec.readyTimer = null;
+    }
+    if (rec.retiredSourceId) {
+      const staleId = rec.retiredSourceId;
+      rec.retiredSourceId = null;
+      callMediaSdk('ls_source.DestorySource', { sourceIds: [staleId] }).catch(() => {});
     }
     rec.pendingPng = null;
     rec.pendingImage = null;
@@ -209,8 +265,9 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
     const slot0 = path.join(frameDir, `browser_${safeId}_0.png`);
     const slot1 = path.join(frameDir, `browser_${safeId}_1.png`);
     const latestPath = path.join(frameDir, `browser_${safeId}_latest.png`);
-    fs.writeFileSync(slot0, TRANSPARENT_1X1_PNG);
-    fs.writeFileSync(latestPath, TRANSPARENT_1X1_PNG);
+    const initialTransparent = buildTransparentPngSync(bw, bh);
+    fs.writeFileSync(slot0, initialTransparent);
+    fs.writeFileSync(latestPath, initialTransparent);
 
     const uniAttr = buildVisualUniAttrFromLayer(layer, canvasW, canvasH, fps, 5);
     const res = await callMediaSdk('ls_image.Create', {
@@ -224,6 +281,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
       },
     });
     const visualId = (res && res.visualId) || null;
+    const initialSourceId = (res && res.sourceId) ? String(res.sourceId) : null;
     if (visualId) {
       const debugLogPath = path.join(frameDir, `browser_${safeId}_debug.log`);
       const logDebug = (msg) => {
@@ -319,6 +377,9 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
       const rec = {
         win,
         visualId,
+        currentSourceId: initialSourceId,
+        retiredSourceId: null,
+        defaultUniAttr: uniAttr,
         slot: 1,
         lastPaintAt: 0,
         lastPreviewWriteAt: 0,
@@ -421,22 +482,67 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         try {
           const targetPath = rec.slot === 0 ? slot0 : slot1;
           rec.slot = rec.slot === 0 ? 1 : 0;
-          const doSetFile = () => {
+          const doSetFile = async () => {
             if (checkShuttingDown() || state.browserWindows.get(clientId) !== rec) {
               finishFlush();
               return;
             }
             schedulePreviewWrite(png);
-            callMediaSdk('ls_image.SetFile', {
-              visualId: rec.visualId,
-              path: targetPath,
-            })
-              .catch((err) => {
-                logDebug(`SetFile err=${String(err)}`);
-              })
-              .finally(() => {
-                finishFlush();
-              });
+            try {
+              // MediaSDK 1.41.2 ls_image.SetFile fails with MediaSourceResetFile ("url" vs "file_path").
+              // Use ls_source.CreateSource(IMAGE) + ls_layer.UpdateLayerSource (CanvasItemChangeVisual)
+              // with double-buffered source retirement and re-apply layer transform/crop cleanly!
+              const createdSrc = await callMediaSdk('ls_source.CreateSource', {
+                sourceType: 5, // SOURCE_TYPE_IMAGE
+                sourceInfo: {
+                  imageInfo: {
+                    materialParam: {
+                      path: targetPath,
+                      size: { x: bw, y: bh },
+                      loop: false,
+                    },
+                  },
+                },
+              }).catch(() => null);
+              if (createdSrc && createdSrc.sourceId) {
+                const nextSourceId = String(createdSrc.sourceId);
+                if (checkShuttingDown() || state.browserWindows.get(clientId) !== rec) {
+                  callMediaSdk('ls_source.DestorySource', { sourceIds: [nextSourceId] }).catch(() => {});
+                  finishFlush();
+                  return;
+                }
+                await callMediaSdk('ls_layer.UpdateLayerSource', {
+                  layerId: rec.visualId,
+                  targetSourceId: nextSourceId,
+                });
+                const mapEntry = state.visualLayerMap && state.visualLayerMap.get(clientId);
+                const activeAttr = (mapEntry && mapEntry.lastAppliedUniAttr) || rec.defaultUniAttr;
+                if (activeAttr) {
+                  await callMediaSdk('ls_visual.SetVisualUniAttr', {
+                    visualId: rec.visualId,
+                    visualUniAttr: activeAttr,
+                  }).catch(() => {});
+                }
+                const toDestroy = rec.retiredSourceId;
+                rec.retiredSourceId =
+                  rec.currentSourceId && rec.currentSourceId !== nextSourceId
+                    ? rec.currentSourceId
+                    : null;
+                rec.currentSourceId = nextSourceId;
+                if (toDestroy && toDestroy !== nextSourceId) {
+                  callMediaSdk('ls_source.DestorySource', { sourceIds: [toDestroy] }).catch(() => {});
+                }
+              } else {
+                await callMediaSdk('ls_image.SetFile', {
+                  visualId: rec.visualId,
+                  path: targetPath,
+                });
+              }
+            } catch (err) {
+              logDebug(`SetFile err=${String(err)}`);
+            } finally {
+              finishFlush();
+            }
           };
           if (fs.promises && typeof fs.promises.writeFile === 'function' && png.length > 4096) {
             fs.promises
@@ -474,7 +580,12 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         }
         if (rec.pendingPng) {
           const png = rec.pendingPng;
-          rec.pendingPng = null;
+          if (rec.retiredSourceId) {
+      const staleId = rec.retiredSourceId;
+      rec.retiredSourceId = null;
+      callMediaSdk('ls_source.DestorySource', { sourceIds: [staleId] }).catch(() => {});
+    }
+    rec.pendingPng = null;
           rec.paintInflight = true;
           dispatchPngBuffer(png);
           return;
@@ -487,6 +598,9 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         try {
           const sz = image.getSize();
           const pixelCount = sz.width * sz.height;
+          if (tag === 'capturePage' && rec.paintCount > 0) {
+            return;
+          }
           if (
             !rec.hadNonWhiteFrame &&
             (rec.finishedLoadAt === 0 || Date.now() - rec.finishedLoadAt < 1200)
@@ -494,6 +608,13 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
             const bmpCheck = image.toBitmap();
             if (isSolidOpaqueWhiteBgra(bmpCheck, sz.width, sz.height)) {
               logDebug(`${tag} skipped initial solid-white flash ${sz.width}x${sz.height}`);
+              return;
+            }
+          }
+          if (tag === 'capturePage' && typeof image.toBitmap === 'function') {
+            const bmpCap = image.toBitmap();
+            if (isOpaqueWhiteBackdropCaptureBgra(bmpCap, sz.width, sz.height)) {
+              logDebug(`capturePage skipped opaque-white OSR composite ${sz.width}x${sz.height}`);
               return;
             }
           }
@@ -590,7 +711,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
             });
           const baseCssPromise = win.webContents
             .insertCSS(
-              'html, body { background: transparent !important; background-color: transparent !important; overflow: hidden !important; }'
+              ':root, html, body { background: transparent !important; background-color: transparent !important; overflow: hidden !important; }'
             )
             .catch((err) => {
               logDebug(`insertCSS err=${String(err)}`);

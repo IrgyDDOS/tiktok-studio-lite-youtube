@@ -1135,10 +1135,43 @@ module.exports = function createSceneRpcHandlers(ctx) {
     if (!fs.existsSync(filePath)) {
       return { updated: false, error: 'file not found' };
     }
-    await callMediaSdk('ls_image.SetFile', {
-      visualId: entry.visualId,
-      path: filePath,
-    });
+    const createdSrc = await callMediaSdk('ls_source.CreateSource', {
+      sourceType: 5, // SOURCE_TYPE_IMAGE
+      sourceInfo: {
+        imageInfo: {
+          materialParam: {
+            path: filePath,
+            size: {
+              x: Math.max(16, Math.round(Number(entry.sourceWidth) || state.canvasWidth || 1920)),
+              y: Math.max(16, Math.round(Number(entry.sourceHeight) || state.canvasHeight || 1080)),
+            },
+            loop: false,
+          },
+        },
+      },
+    }).catch(() => null);
+    if (createdSrc && createdSrc.sourceId) {
+      const nextSourceId = String(createdSrc.sourceId);
+      await callMediaSdk('ls_layer.UpdateLayerSource', {
+        layerId: entry.visualId,
+        targetSourceId: nextSourceId,
+      });
+      if (entry.lastAppliedUniAttr) {
+        await callMediaSdk('ls_visual.SetVisualUniAttr', {
+          visualId: entry.visualId,
+          visualUniAttr: entry.lastAppliedUniAttr,
+        }).catch(() => {});
+      }
+      if (entry.activeSourceId && entry.activeSourceId !== nextSourceId) {
+        callMediaSdk('ls_source.DestorySource', { sourceIds: [entry.activeSourceId] }).catch(() => {});
+      }
+      entry.activeSourceId = nextSourceId;
+    } else {
+      await callMediaSdk('ls_image.SetFile', {
+        visualId: entry.visualId,
+        path: filePath,
+      });
+    }
     if (entry.layer) {
       entry.layer.imagePath = filePath;
       if (entry.kind === 'alert_box') {
