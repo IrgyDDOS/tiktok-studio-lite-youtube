@@ -68,7 +68,7 @@ jobs:
           Get-Content "target/release/SHA256SUMS.txt"
 
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: TikTok-LIVE-Studio-Lite-Setup
           path: |
