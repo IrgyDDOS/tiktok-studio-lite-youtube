@@ -1,0 +1,526 @@
+'use strict';
+
+module.exports = function createBrowserSourceRuntime(ctx) {
+  const {
+    BROWSER_DEBUG_LOG_KEEP_BYTES,
+    BROWSER_DEBUG_LOG_MAX_BYTES,
+    BROWSER_PREVIEW_MIN_INTERVAL_MS,
+    BROWSER_SOURCE_PARTITION,
+    BrowserWindow,
+    app,
+    appDir,
+    buildBrowserVisibilityOverrideScript,
+    buildVisualUniAttrFromLayer,
+    callMediaSdk,
+    clampBrowserSourceDimensions,
+    deleteBrowserFrameFiles,
+    fs,
+    isAllowedBrowserNavigationUrl,
+    isShuttingDown,
+    isSolidOpaqueWhiteBgra,
+    normalizeConsoleMessageArgs,
+    path,
+    redactInlineUrls,
+    redactUrl,
+    sanitizeBrowserLayerId,
+    sanitizeBrowserUserAgent,
+    sendEvent,
+    session,
+    state,
+    truncateDebugLogBuffer,
+    userDataDir,
+    validateBrowserSourceUrl,
+    webFrameMain,
+  } = ctx;
+  const checkShuttingDown =
+    typeof isShuttingDown === 'function' ? isShuttingDown : () => false;
+
+// 1x1 fully transparent PNG RGBA(0,0,0,0) so ls_image.Create succeeds immediately before first browser paint
+const TRANSPARENT_1X1_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=',
+  'base64'
+);
+
+function destroyBrowserSource(clientId, options = {}) {
+  const deleteFiles = Boolean(options && options.deleteFiles);
+  const rec = state.browserWindows.get(clientId);
+  if (rec) {
+    state.browserWindows.delete(clientId);
+    if (rec.captureTimer) {
+      clearInterval(rec.captureTimer);
+      rec.captureTimer = null;
+    }
+    if (rec.flushTimer) {
+      clearTimeout(rec.flushTimer);
+      rec.flushTimer = null;
+    }
+    if (rec.previewTimer) {
+      clearTimeout(rec.previewTimer);
+      rec.previewTimer = null;
+    }
+    if (rec.readyTimer) {
+      clearTimeout(rec.readyTimer);
+      rec.readyTimer = null;
+    }
+    rec.pendingPng = null;
+    rec.lastPng = null;
+    try {
+      if (rec.win && !rec.win.isDestroyed()) {
+        rec.win.destroy();
+      }
+    } catch {
+      // Best-effort cleanup: window may already be tearing down.
+    }
+  }
+  if (deleteFiles) {
+    sendEvent('browser.status', { layerId: clientId, state: 'closed' });
+    const frameDir = path.join(userDataDir, 'browser_frames');
+    deleteBrowserFrameFiles(frameDir, clientId, (name, err) => {
+      sendEvent('bridge.warn', {
+        stage: 'browserSourceCleanup',
+        layerId: clientId,
+        message: `Failed deleting ${name}: ${String(err)}`,
+      });
+    });
+  }
+}
+
+function destroyAllBrowserSources() {
+  for (const cid of Array.from(state.browserWindows.keys())) {
+    destroyBrowserSource(cid);
+  }
+}
+
+
+async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
+    const rawUrl = (payload && payload.url) || layer.sourceKey || '';
+    const validUrl = validateBrowserSourceUrl(rawUrl);
+    if (!validUrl) {
+      throw new Error(`Invalid browser source URL (must be http:// or https://): ${rawUrl}`);
+    }
+    const clientId = String(layer.id || 'browser');
+    destroyBrowserSource(clientId);
+
+    const { width: bw, height: bh } = clampBrowserSourceDimensions(
+      layer.sourceWidth,
+      layer.sourceHeight
+    );
+    const bfps = Math.max(5, Math.min(30, Math.round(Number(layer.cameraFps) || 20)));
+    const muted = Boolean(payload && payload.muted);
+    const customCss = String((payload && payload.customCss) || '').trim();
+
+    const frameDir = path.join(userDataDir, 'browser_frames');
+    fs.mkdirSync(frameDir, { recursive: true });
+    const safeId = sanitizeBrowserLayerId(clientId);
+    const slot0 = path.join(frameDir, `browser_${safeId}_0.png`);
+    const slot1 = path.join(frameDir, `browser_${safeId}_1.png`);
+    const latestPath = path.join(frameDir, `browser_${safeId}_latest.png`);
+    fs.writeFileSync(slot0, TRANSPARENT_1X1_PNG);
+    fs.writeFileSync(latestPath, TRANSPARENT_1X1_PNG);
+
+    const uniAttr = buildVisualUniAttrFromLayer(layer, canvasW, canvasH, fps, 5);
+    const res = await callMediaSdk('ls_image.Create', {
+      visualUniAttr: uniAttr,
+      createParam: {
+        materialParam: {
+          path: slot0,
+          size: { x: bw, y: bh },
+          loop: true,
+        },
+      },
+    });
+    const visualId = (res && res.visualId) || null;
+    if (visualId) {
+      const debugLogPath = path.join(frameDir, `browser_${safeId}_debug.log`);
+      const logDebug = (msg) => {
+        try {
+          fs.appendFileSync(debugLogPath, `[${new Date().toISOString()}] ${msg}\n`);
+          const st = fs.statSync(debugLogPath);
+          if (st.size > BROWSER_DEBUG_LOG_MAX_BYTES) {
+            const raw = fs.readFileSync(debugLogPath);
+            const trimmed = truncateDebugLogBuffer(
+              raw,
+              BROWSER_DEBUG_LOG_MAX_BYTES,
+              BROWSER_DEBUG_LOG_KEEP_BYTES
+            );
+            if (trimmed) {
+              fs.writeFileSync(debugLogPath, trimmed);
+            }
+          }
+        } catch {
+          // Best-effort diagnostic logging; ignore I/O errors to avoid cascading failures.
+        }
+      };
+      try {
+        fs.writeFileSync(
+          debugLogPath,
+          `[${new Date().toISOString()}] init url=${redactUrl(validUrl)} size=${bw}x${bh}@${bfps} partition=${BROWSER_SOURCE_PARTITION}\n`
+        );
+      } catch {
+        // Best-effort debug log initialization.
+      }
+
+      const win = new BrowserWindow({
+        width: bw,
+        height: bh,
+        show: false,
+        frame: false,
+        transparent: true,
+        backgroundColor: '#00000000',
+        webPreferences: {
+          partition: BROWSER_SOURCE_PARTITION,
+          offscreen: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+          // Preload only imports `webFrame`, which is supported in Electron sandboxed preloads.
+          sandbox: true,
+          backgroundThrottling: false,
+          preload: path.join(appDir, 'browser_source_preload.js'),
+        },
+      });
+      try {
+        win.webContents.setBackgroundThrottling(false);
+      } catch (e) {
+        logDebug(`setBackgroundThrottling err=${String(e)}`);
+      }
+      win.webContents.on('console-message', (...args) => {
+        const c = normalizeConsoleMessageArgs(...args);
+        const safeSource = c.sourceId ? redactUrl(c.sourceId) : '';
+        const loc = safeSource ? ` (${safeSource}:${c.line})` : c.line ? ` (line ${c.line})` : '';
+        const safeMsg = redactInlineUrls(c.message).slice(0, 1024);
+        logDebug(`console[${c.level}] ${safeMsg}${loc}`);
+      });
+      win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      win.webContents.on('will-navigate', (event, targetUrl) => {
+        if (!isAllowedBrowserNavigationUrl(targetUrl)) {
+          event.preventDefault();
+          logDebug(`will-navigate blocked url=${redactUrl(targetUrl)}`);
+        }
+      });
+      win.webContents.on('will-redirect', (event, targetUrl) => {
+        if (!isAllowedBrowserNavigationUrl(targetUrl)) {
+          event.preventDefault();
+          logDebug(`will-redirect blocked url=${redactUrl(targetUrl)}`);
+        }
+      });
+      win.webContents.on('render-process-gone', (_e, details) => {
+        logDebug(`render-process-gone reason=${details && details.reason} exitCode=${details && details.exitCode}`);
+      });
+      win.webContents.on('did-fail-provisional-load', (_e, code, desc, failedUrl, isMainFrame) => {
+        if (code === -3 && isMainFrame !== false) return;
+        logDebug(
+          `did-fail-provisional-load code=${code} desc=${desc} main=${isMainFrame !== false} url=${redactUrl(failedUrl)}`
+        );
+      });
+      const rawSessionUa =
+        (win.webContents.session && win.webContents.session.getUserAgent()) ||
+        win.webContents.getUserAgent() ||
+        '';
+      const cleanUa = sanitizeBrowserUserAgent(rawSessionUa, app.getName());
+      if (cleanUa) {
+        win.webContents.setUserAgent(cleanUa);
+      }
+      win.webContents.setFrameRate(bfps);
+      win.webContents.setAudioMuted(muted);
+      const rec = {
+        win,
+        visualId,
+        slot: 1,
+        lastPaintAt: 0,
+        lastPreviewWriteAt: 0,
+        paintInflight: false,
+        paintCount: 0,
+        readyToPaint: false,
+        finishedLoadAt: 0,
+        hadNonWhiteFrame: false,
+        pendingPng: null,
+        lastPng: null,
+        flushTimer: null,
+        previewTimer: null,
+        captureTimer: null,
+        readyTimer: null,
+        url: validUrl,
+        logDebug,
+      };
+      state.browserWindows.set(clientId, rec);
+
+      const writePreviewLatest = (pngBuf) => {
+        if (
+          !pngBuf ||
+          pngBuf.length === 0 ||
+          checkShuttingDown() ||
+          state.browserWindows.get(clientId) !== rec
+        ) {
+          return;
+        }
+        const tmpLatest = `${latestPath}.tmp`;
+        try {
+          fs.writeFileSync(tmpLatest, pngBuf);
+          fs.renameSync(tmpLatest, latestPath);
+          rec.lastPreviewWriteAt = Date.now();
+        } catch (err) {
+          logDebug(`preview write err=${String(err)}`);
+        }
+      };
+
+      const schedulePreviewWrite = (pngBuf) => {
+        const now = Date.now();
+        const elapsed = now - rec.lastPreviewWriteAt;
+        if (elapsed >= BROWSER_PREVIEW_MIN_INTERVAL_MS) {
+          if (rec.previewTimer) {
+            clearTimeout(rec.previewTimer);
+            rec.previewTimer = null;
+          }
+          writePreviewLatest(pngBuf);
+          return;
+        }
+        if (!rec.previewTimer) {
+          rec.previewTimer = setTimeout(() => {
+            rec.previewTimer = null;
+            if (rec.lastPng && state.browserWindows.get(clientId) === rec) {
+              writePreviewLatest(rec.lastPng);
+            }
+          }, BROWSER_PREVIEW_MIN_INTERVAL_MS - elapsed);
+        }
+      };
+
+      const minIntervalMs = Math.max(33, Math.floor(1000 / bfps));
+      const flushPng = () => {
+        if (checkShuttingDown() || rec.paintInflight || state.browserWindows.get(clientId) !== rec) {
+          return;
+        }
+        const png = rec.pendingPng;
+        if (!png || png.length === 0) return;
+        const elapsed = Date.now() - rec.lastPaintAt;
+        if (elapsed < minIntervalMs) {
+          if (!rec.flushTimer) {
+            rec.flushTimer = setTimeout(() => {
+              rec.flushTimer = null;
+              flushPng();
+            }, minIntervalMs - elapsed);
+          }
+          return;
+        }
+        rec.pendingPng = null;
+        if (rec.lastPng && rec.lastPng.length === png.length && Buffer.compare(rec.lastPng, png) === 0) {
+          return;
+        }
+        rec.lastPng = png;
+        rec.lastPaintAt = Date.now();
+        rec.paintInflight = true;
+        try {
+          const targetPath = rec.slot === 0 ? slot0 : slot1;
+          rec.slot = rec.slot === 0 ? 1 : 0;
+          fs.writeFileSync(targetPath, png);
+          schedulePreviewWrite(png);
+          callMediaSdk('ls_image.SetFile', {
+            visualId: rec.visualId,
+            path: targetPath,
+          })
+            .catch((err) => {
+              logDebug(`SetFile err=${String(err)}`);
+            })
+            .finally(() => {
+              rec.paintInflight = false;
+              if (rec.pendingPng && state.browserWindows.get(clientId) === rec) {
+                flushPng();
+              }
+            });
+          return;
+        } catch (err) {
+          logDebug(`flushPng err=${String(err)}`);
+        }
+        rec.paintInflight = false;
+      };
+
+      const enqueueImageFrame = (image, tag) => {
+        if (
+          checkShuttingDown() ||
+          !rec.readyToPaint ||
+          state.browserWindows.get(clientId) !== rec ||
+          !image ||
+          image.isEmpty()
+        ) {
+          return;
+        }
+        try {
+          const sz = image.getSize();
+          if (
+            !rec.hadNonWhiteFrame &&
+            (rec.finishedLoadAt === 0 || Date.now() - rec.finishedLoadAt < 1200)
+          ) {
+            const bmp = image.toBitmap();
+            if (isSolidOpaqueWhiteBgra(bmp, sz.width, sz.height)) {
+              logDebug(`${tag} skipped initial solid-white flash ${sz.width}x${sz.height}`);
+              return;
+            }
+          }
+          rec.hadNonWhiteFrame = true;
+          const png = image.toPNG();
+          if (png && png.length > 0) {
+            rec.paintCount += 1;
+            if (rec.paintCount <= 5 || rec.paintCount % 100 === 0) {
+              logDebug(`${tag} #${rec.paintCount} ${sz.width}x${sz.height} bytes=${png.length}`);
+            }
+            rec.pendingPng = png;
+            flushPng();
+          }
+        } catch (err) {
+          logDebug(`enqueueImageFrame err=${String(err)}`);
+        }
+      };
+
+      const enablePaintingOnceReady = () => {
+        if (
+          rec.readyToPaint ||
+          checkShuttingDown() ||
+          win.isDestroyed() ||
+          state.browserWindows.get(clientId) !== rec
+        ) {
+          return;
+        }
+        rec.readyToPaint = true;
+        try {
+          win.webContents.startPainting();
+        } catch (err) {
+          logDebug(`startPainting err=${String(err)}`);
+        }
+      };
+
+      win.webContents.on('dom-ready', () => {
+        logDebug('dom-ready');
+        if (!win.isDestroyed()) {
+          win.webContents
+            .executeJavaScript(buildBrowserVisibilityOverrideScript())
+            .then((vis) => {
+              if (vis && vis.error) {
+                logDebug(`visibility override err=${vis.error}`);
+              } else {
+                logDebug(
+                  `visibility before=${vis && vis.before} after=${vis && vis.after} hasFocus=${vis && vis.hasFocus}`
+                );
+              }
+            })
+            .catch((err) => {
+              logDebug(`visibility override err=${String(err)}`);
+            });
+          const baseCssPromise = win.webContents
+            .insertCSS(
+              'html, body { background: transparent !important; background-color: transparent !important; overflow: hidden !important; }'
+            )
+            .catch((err) => {
+              logDebug(`insertCSS err=${String(err)}`);
+            });
+          const customCssPromise = customCss
+            ? win.webContents.insertCSS(customCss).catch((err) => {
+                logDebug(`customCss err=${String(err)}`);
+              })
+            : Promise.resolve();
+          Promise.all([baseCssPromise, customCssPromise]).finally(() => {
+            enablePaintingOnceReady();
+          });
+        }
+      });
+      win.webContents.on('did-frame-finish-load', (_e, isMainFrame, frameProcessId, frameRoutingId) => {
+        if (
+          isMainFrame ||
+          checkShuttingDown() ||
+          win.isDestroyed() ||
+          state.browserWindows.get(clientId) !== rec
+        ) {
+          return;
+        }
+        try {
+          const frame =
+            webFrameMain && typeof webFrameMain.fromId === 'function'
+              ? webFrameMain.fromId(frameProcessId, frameRoutingId)
+              : null;
+          if (!frame || frame.isDestroyed()) return;
+          const frameUrl = String(frame.url || '');
+          if (!frameUrl.startsWith('http://') && !frameUrl.startsWith('https://')) return;
+          const safeFrameUrl = redactUrl(frameUrl);
+          logDebug(`subframe-finish-load url=${safeFrameUrl}`);
+          frame
+            .executeJavaScript(buildBrowserVisibilityOverrideScript())
+            .then((vis) => {
+              if (vis && vis.error) {
+                logDebug(`subframe visibility err=${vis.error} url=${safeFrameUrl}`);
+              } else {
+                logDebug(
+                  `subframe visibility before=${vis && vis.before} after=${vis && vis.after} hasFocus=${vis && vis.hasFocus} url=${safeFrameUrl}`
+                );
+              }
+            })
+            .catch((err) => {
+              logDebug(`subframe visibility err=${String(err)} url=${safeFrameUrl}`);
+            });
+        } catch (err) {
+          logDebug(`did-frame-finish-load err=${String(err)}`);
+        }
+      });
+      win.webContents.on('did-finish-load', () => {
+        logDebug(`did-finish-load url=${redactUrl(win.webContents.getURL())}`);
+        rec.finishedLoadAt = Date.now();
+        enablePaintingOnceReady();
+        if (checkShuttingDown() || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) {
+          return;
+        }
+        if (rec.readyTimer) {
+          clearTimeout(rec.readyTimer);
+        }
+        // Brief settle after did-finish-load so overlay SPA scripts / WebSockets can connect
+        // before the UI marks the Browser Source as ready.
+        rec.readyTimer = setTimeout(() => {
+          rec.readyTimer = null;
+          if (!checkShuttingDown() && !win.isDestroyed() && state.browserWindows.get(clientId) === rec) {
+            sendEvent('browser.status', { layerId: clientId, state: 'ready' });
+          }
+        }, 450);
+        win.webContents
+          .capturePage()
+          .then((img) => enqueueImageFrame(img, 'capturePage'))
+          .catch((e) => logDebug(`capturePage err=${String(e)}`));
+      });
+      win.webContents.on('did-fail-load', (_e, code, desc, failedUrl, isMainFrame) => {
+        if (code === -3 && isMainFrame !== false) return;
+        const safeFailed = redactUrl(failedUrl || validUrl);
+        logDebug(`did-fail-load code=${code} desc=${desc} main=${isMainFrame !== false} url=${safeFailed}`);
+        if (isMainFrame !== false) {
+          if (rec.readyTimer) {
+            clearTimeout(rec.readyTimer);
+            rec.readyTimer = null;
+          }
+          sendEvent('browser.status', { layerId: clientId, state: 'error' });
+          sendEvent('bridge.warn', {
+            stage: 'browserSource',
+            layerId: clientId,
+            message: `Browser source load failed (${code}: ${desc}) for ${safeFailed}`,
+          });
+        }
+      });
+      win.webContents.on('paint', (_evt, _dirty, image) => {
+        enqueueImageFrame(image, 'paint');
+      });
+      sendEvent('browser.status', { layerId: clientId, state: 'loading' });
+      win.loadURL(validUrl).catch((e) => logDebug(`loadURL err=${redactInlineUrls(String(e))}`));
+    }
+
+    return {
+      visualId,
+      effectiveType: 5,
+      backend: 'ls_image',
+      method: 'browser',
+      windowParam: null,
+      matchedLive: true,
+      sourceWidth: bw,
+      sourceHeight: bh,
+      uniAttr,
+    };
+}
+
+  return {
+    destroyBrowserSource,
+    destroyAllBrowserSources,
+    createBrowserVisualLayer,
+  };
+};

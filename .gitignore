@@ -1,0 +1,15 @@
+/target/
+/.runtime/
+/.userdata/
+/node_modules/
+/reference-js/node_modules/
+/reference-js/rust/*/target/
+/reference-js/rust/*/pkg/
+/bridge/app/node_modules/
+/bridge/proto/mediasdk_proto.json
+/TikTok Studio Lite.lnk
+/TikTok LIVE Studio Lite.lnk
+*.log
+/parfaitlog/
+__pycache__/
+*.pyc

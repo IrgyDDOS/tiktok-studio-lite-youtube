@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  fmt:
+    name: Rust Format
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check workspace formatting
+        run: cargo fmt --all -- --check
+      - name: Check excluded reference-js Rust crate formatting
+        shell: pwsh
+        run: |
+          foreach ($crate in @("auto-adapt-rs", "bandwidth-probe-rs", "ingest-selector-rs")) {
+            Push-Location "reference-js/rust/$crate"
+            cargo fmt -- --check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Pop-Location
+          }
+
+  clippy:
+    name: Rust Clippy
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy excluded reference-js Rust crates
+        shell: pwsh
+        run: |
+          foreach ($crate in @("auto-adapt-rs", "bandwidth-probe-rs", "ingest-selector-rs")) {
+            Push-Location "reference-js/rust/$crate"
+            cargo clippy --all-targets -- -D warnings
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Pop-Location
+          }
+
+  test-rust:
+    name: Rust Tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Test excluded reference-js Rust crates
+        shell: pwsh
+        run: |
+          foreach ($crate in @("auto-adapt-rs", "bandwidth-probe-rs", "ingest-selector-rs")) {
+            Push-Location "reference-js/rust/$crate"
+            cargo test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Pop-Location
+          }
+
+  test-node:
+    name: Node Tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: bridge/app/package-lock.json
+      - name: Install bridge production dependencies
+        working-directory: bridge/app
+        run: npm ci --omit=dev
+      - name: Syntax check bridge scripts
+        shell: pwsh
+        run: |
+          foreach ($js in (Get-ChildItem -Path "bridge\app" -Recurse -Filter "*.js" | Where-Object { $_.FullName -notmatch "\\node_modules\\" })) {
+            node --check $js.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Bridge domain tests
+        working-directory: bridge
+        run: node --test
+      - name: Reference JS tests
+        working-directory: reference-js
+        run: node --test test/bandwidth_and_adapt.test.js test/ingest_selector.test.js
+
+  smoke-check:
+    name: CLI Self-Check Smoke Test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build tiktok-studio-lite
+        run: cargo build -p tiktok-studio-lite
+      - name: Run headless --self-check
+        shell: pwsh
+        run: |
+          .\target\debug\tiktok-studio-lite.exe --self-check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  security-audit:
+    name: Dependency Security Audit
+    # EmbarkStudios/cargo-deny-action is a Linux container action; npm audit + Cargo.lock check need no Windows SDK.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: bridge/app/package-lock.json
+      - name: npm audit (production dependencies)
+        working-directory: bridge/app
+        run: npm audit --omit=dev --audit-level=high
+      - name: Cargo dependency advisory check
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
