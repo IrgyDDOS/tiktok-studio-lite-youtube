@@ -11,7 +11,7 @@ jobs:
     name: Rust Format
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check workspace formatting
         run: cargo fmt --all -- --check
       - name: Check excluded reference-js Rust crate formatting
@@ -28,7 +28,7 @@ jobs:
     name: Rust Clippy
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Clippy workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -46,7 +46,7 @@ jobs:
     name: Rust Tests
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Test workspace
         run: cargo test --workspace
@@ -64,7 +64,7 @@ jobs:
     name: Node Tests
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -91,7 +91,7 @@ jobs:
     name: CLI Self-Check Smoke Test
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Build tiktok-studio-lite
         run: cargo build -p tiktok-studio-lite
@@ -106,7 +106,7 @@ jobs:
     # EmbarkStudios/cargo-deny-action is a Linux container action; npm audit + Cargo.lock check need no Windows SDK.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 20
