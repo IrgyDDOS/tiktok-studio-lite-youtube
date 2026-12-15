@@ -9,6 +9,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     buildSceneLayerSignature,
     buildVisualUniAttrForEntry,
     callMediaSdk,
+    cleanupActiveStingerOverlay,
     cleanupDeferredTransitionScene,
     clearGameFallbackTimer,
     clearVisualResyncTimer,
@@ -168,6 +169,113 @@ module.exports = function createSceneRpcHandlers(ctx) {
       : [];
     const desiredIds = new Set(desiredLayers.map((l) => String(l.id)));
     const desiredAudios = Array.isArray(params.audioChannels) ? params.audioChannels : [];
+
+    // Real OBS-style Stinger Transition: mount a temporary full-canvas top-most `ls_fav` video
+    // overlay playing the user's .webm/.mov/.mp4/.gif on the active canvas, wait until the
+    // configured Cut Point (middleProgress * durationMs), swap underlying scene layers underneath
+    // the stinger, and dispose the stinger cleanly once playback completes.
+    let activeStingerVisualId = null;
+    let stingerTailMs = 0;
+    const activeTr = state.activeTransitionConfig || {};
+    const activeTrKind = String(activeTr.kind || '').trim().toLowerCase();
+    const isCrossSceneSwitch =
+      Boolean(state.activeClientSceneId) &&
+      Boolean(desiredClientSceneId) &&
+      state.activeClientSceneId !== desiredClientSceneId &&
+      Boolean(state.activeCanvasId) &&
+      Number(state.activeLayoutMode) === Number(layoutMode);
+
+    if (
+      isCrossSceneSwitch &&
+      (activeTrKind === 'stinger' || activeTrKind === 'cartoon') &&
+      typeof activeTr.filePath === 'string' &&
+      activeTr.filePath.trim() &&
+      fs.existsSync(activeTr.filePath.trim())
+    ) {
+      await cleanupActiveStingerOverlay().catch(() => {});
+      const stingerDurMs = Math.max(
+        200,
+        Math.min(10000, Math.round(Number(activeTr.durationMs) || 1200))
+      );
+      const midRaw = Number(activeTr.middleProgress);
+      const stingerMid = Number.isFinite(midRaw) ? Math.max(0.05, Math.min(0.95, midRaw)) : 0.5;
+      const cutDelayMs = Math.max(80, Math.round(stingerDurMs * stingerMid));
+      stingerTailMs = Math.max(200, stingerDurMs - cutDelayMs + 250);
+
+      const stingerLayer = {
+        id: '__stinger_overlay__',
+        kind: 'media',
+        mediaPath: activeTr.filePath.trim(),
+        mediaLoop: false,
+        mediaHardDecode: false,
+        mediaVolume: 1.0,
+        x: 0,
+        y: 0,
+        width,
+        height,
+        sourceWidth: width,
+        sourceHeight: height,
+        visible: true,
+        opacity: 100,
+      };
+      const createdStinger = await createVisualForLayer(
+        stingerLayer,
+        width,
+        height,
+        fps,
+        {},
+        null
+      ).catch((err) => {
+        warnScene('createStingerVisual', err);
+        return null;
+      });
+      if (createdStinger && createdStinger.visualId) {
+        activeStingerVisualId = String(createdStinger.visualId);
+        state.activeStingerOverlay = {
+          visualId: activeStingerVisualId,
+          canvasId: String(state.activeCanvasId),
+          timer: null,
+        };
+        const canvasInfo = {
+          canvasId: state.activeCanvasId,
+          sceneInfo: { layoutMode: state.activeLayoutMode, sceneId: state.activeSceneId },
+        };
+        if (state.usingLayoutScene) {
+          await callMediaSdk('ls_layout.AddVisuals', {
+            canvasInfo,
+            visualIds: [activeStingerVisualId],
+          }).catch(() =>
+            callMediaSdk('ls_canvas.AddLayers', {
+              canvasId: state.activeCanvasId,
+              layerIds: [activeStingerVisualId],
+            })
+          );
+          if (createdStinger.uniAttr) {
+            await callMediaSdk('ls_visual.SetVisualUniAttr', {
+              visualId: activeStingerVisualId,
+              visualUniAttr: createdStinger.uniAttr,
+            }).catch(() => {});
+          }
+          await callMediaSdk('ls_layout.ResetOrder', {
+            canvasInfo,
+            visualIds: orderVisualIdsTopToBottom([...state.activeVisualIds, activeStingerVisualId]),
+          }).catch(() => {});
+        } else {
+          await callMediaSdk('ls_canvas.AddLayers', {
+            canvasId: state.activeCanvasId,
+            layerIds: [activeStingerVisualId],
+          }).catch(() => {});
+          if (createdStinger.uniAttr) {
+            await callMediaSdk('ls_visual.SetVisualUniAttr', {
+              visualId: activeStingerVisualId,
+              visualUniAttr: createdStinger.uniAttr,
+            }).catch(() => {});
+          }
+        }
+        // Hold outgoing Scene A under the playing Stinger until the exact Cut Point
+        await new Promise((r) => setTimeout(r, cutDelayMs));
+      }
+    }
 
     // Real MediaSDK dual-scene GPU transition when switching to a different scene with a non-Cut transition.
     // Verified against TikTok LIVE Studio 1.41.2 (8504.a255e9e0.js): attach CANVAS_FILTER_TRANSITION
@@ -566,13 +674,24 @@ module.exports = function createSceneRpcHandlers(ctx) {
         }
       }
 
-      const orderChanged = orderedVisualIds.length !== state.activeVisualIds.length ||
+      const finalOrderIds = activeStingerVisualId
+        ? [...orderedVisualIds, activeStingerVisualId]
+        : orderedVisualIds;
+      const orderChanged =
+        Boolean(activeStingerVisualId) ||
+        orderedVisualIds.length !== state.activeVisualIds.length ||
         orderedVisualIds.some((id, i) => id !== state.activeVisualIds[i]);
-      if (orderChanged && orderedVisualIds.length > 1 && state.usingLayoutScene) {
+      if (orderChanged && finalOrderIds.length > 1 && state.usingLayoutScene) {
         await callMediaSdk('ls_layout.ResetOrder', {
           canvasInfo: layoutCanvasInfo,
-          visualIds: orderVisualIdsTopToBottom(orderedVisualIds),
+          visualIds: orderVisualIdsTopToBottom(finalOrderIds),
         }).catch((err) => warnScene('resetLayerOrder', err));
+      }
+      if (activeStingerVisualId && state.activeStingerOverlay) {
+        const stingerVid = activeStingerVisualId;
+        state.activeStingerOverlay.timer = setTimeout(() => {
+          cleanupActiveStingerOverlay(stingerVid).catch(() => {});
+        }, stingerTailMs);
       }
     }
 
@@ -936,6 +1055,12 @@ module.exports = function createSceneRpcHandlers(ctx) {
     state.activeTransitionConfig = { ...params };
     if (!state.mediaSdkReady || !state.activeCanvasId) {
       return { applied: false };
+    }
+    const normKind = String(params.kind || '').trim().toLowerCase();
+    if (normKind === 'stinger' || normKind === 'cartoon') {
+      // Stinger uses the canvas-level ls_fav overlay engine; clear any prior canvas transition filter.
+      await ensureCanvasTransitionFilter({ kind: 'cut' }, [state.activeCanvasId]).catch(() => {});
+      return { applied: true, kind: 'stinger' };
     }
     try {
       const filterId = await ensureCanvasTransitionFilter(params, [state.activeCanvasId]);

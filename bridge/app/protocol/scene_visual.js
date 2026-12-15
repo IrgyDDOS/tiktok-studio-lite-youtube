@@ -1160,6 +1160,12 @@ function shouldUseMediaSdkSceneTransition({
   if (Number(fromLayoutMode) !== Number(toLayoutMode)) {
     return false;
   }
+  const kind = String((transition && transition.kind) || '').trim().toLowerCase();
+  // Stinger runs as a real top-most full-canvas ls_fav video overlay so alpha transparency,
+  // audio, exact cut-point timing, AND live Preview frames all work reliably.
+  if (kind === 'stinger' || kind === 'cartoon') {
+    return false;
+  }
   return buildCanvasTransitionFilterPayload(transition || {}) !== null;
 }
 

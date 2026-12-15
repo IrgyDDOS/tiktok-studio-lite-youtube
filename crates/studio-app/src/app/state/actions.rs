@@ -986,6 +986,14 @@ impl StudioLiteApp {
         self.last_preview_tick = Instant::now() - Duration::from_secs(1);
 
         let tr = self.profile.transition.clone();
+        if tr.kind == SceneTransitionKind::Stinger && !tr.stinger_path.trim().is_empty() {
+            // Stream real GPU MediaSDK preview frames during Stinger playback instead of a static cut.
+            self.active_transition = None;
+            let total_ms = u64::from(tr.duration_ms.clamp(200, 10_000)) + 700;
+            self.sdk_transition_preview_until =
+                Some(Instant::now() + Duration::from_millis(total_ms));
+            return;
+        }
         if tr.kind == SceneTransitionKind::Cut {
             self.active_transition = None;
             if !incoming_has_visuals {

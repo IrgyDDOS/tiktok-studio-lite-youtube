@@ -187,7 +187,13 @@ impl StudioLiteApp {
         }
 
         let is_dragging = self.active_drag.is_some();
-        let effective_preview_ms = if is_dragging {
+        let force_sdk_preview = self
+            .sdk_transition_preview_until
+            .is_some_and(|u| Instant::now() < u);
+        if !force_sdk_preview {
+            self.sdk_transition_preview_until = None;
+        }
+        let effective_preview_ms = if is_dragging || force_sdk_preview {
             Some(16)
         } else {
             cadence.preview_interval_ms
@@ -232,8 +238,9 @@ impl StudioLiteApp {
                     )
             });
             let remote_ready = self.mediasdk_ready
-                && (self.studio_mode || !self.scene_dirty)
-                && !self.sync_inflight.load(Ordering::SeqCst);
+                && (force_sdk_preview
+                    || ((self.studio_mode || !self.scene_dirty)
+                        && !self.sync_inflight.load(Ordering::SeqCst)));
             let client_opt = if remote_ready {
                 self.bridge.clone()
             } else {
@@ -251,7 +258,8 @@ impl StudioLiteApp {
                 prog_layers,
                 has_camera_or_media,
                 has_mediasdk_capture_layer,
-                allow_mediasdk_snapshot: cadence.allow_mediasdk_snapshot,
+                force_sdk_preview,
+                allow_mediasdk_snapshot: cadence.allow_mediasdk_snapshot || force_sdk_preview,
                 fast_scale: cadence.fast_preview_scale || is_dragging,
                 is_dragging,
                 client_opt,

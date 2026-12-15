@@ -187,6 +187,9 @@ impl eframe::App for StudioLiteApp {
             busy_or_polling: self.qr_token.is_some()
                 || self.busy_label.is_some()
                 || self.yt_busy
+                || self
+                    .sdk_transition_preview_until
+                    .is_some_and(|u| Instant::now() < u)
                 || self.live_chat_sending
                 || self.boost_cards_inflight.load(Ordering::SeqCst)
                 || self.boost_consume_inflight.load(Ordering::SeqCst)
@@ -216,7 +219,12 @@ impl eframe::App for StudioLiteApp {
         self.tick_live_preview_and_audio_meters(cadence);
         self.handle_shortcuts(ctx);
 
-        if let Some(ms) = cadence.repaint_interval_ms {
+        if self
+            .sdk_transition_preview_until
+            .is_some_and(|u| Instant::now() < u)
+        {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if let Some(ms) = cadence.repaint_interval_ms {
             ctx.request_repaint_after(Duration::from_millis(ms));
         }
 

@@ -278,6 +278,8 @@ const state = {
   activeTransitionConfig: { kind: 'fade', durationMs: 300, direction: 0, color: 0 },
   // oldCanvasId -> { sceneId, canvasId, layoutMode, visualEntries, filterId, timer }
   pendingTransitionCleanups: new Map(),
+  // Temporary top-most ls_fav overlay active during OBS-style Stinger scene transition
+  activeStingerOverlay: null,
   lastStreamError: null,
   lastStreamEvent: null,
   activeVideoEncoder: null,
@@ -712,6 +714,10 @@ function loadMediaSdkAddon() {
         if (entry && entry.timer) clearTimeout(entry.timer);
       }
       state.pendingTransitionCleanups.clear();
+      if (state.activeStingerOverlay && state.activeStingerOverlay.timer) {
+        clearTimeout(state.activeStingerOverlay.timer);
+      }
+      state.activeStingerOverlay = null;
       state.activeStreamId = null;
       state.lastStreamError = 'MediaSDK_Server IPC disconnected';
       state.youtubeStreamId = null;
@@ -2274,7 +2280,11 @@ async function cleanupDeferredTransitionScene(oldCanvasId) {
       // Best-effort deferred scene visual disposal.
     });
   }
-  if (entry.filterId && entry.canvasId) {
+  if (
+    entry.filterId &&
+    entry.canvasId &&
+    String(entry.filterId) !== String(state.activeCanvasTransitionFilterId || '')
+  ) {
     await callMediaSdk('ls_canvas.RemoveFilter', {
       canvasId: entry.canvasId,
       filterId: entry.filterId,
@@ -2289,6 +2299,28 @@ async function cleanupDeferredTransitionScene(oldCanvasId) {
       // Best-effort deferred scene removal.
     });
   }
+}
+
+async function cleanupActiveStingerOverlay(expectedVisualId = null) {
+  const cur = state.activeStingerOverlay;
+  if (!cur) return;
+  if (expectedVisualId && String(cur.visualId) !== String(expectedVisualId)) return;
+  state.activeStingerOverlay = null;
+  if (cur.timer) {
+    clearTimeout(cur.timer);
+  }
+  if (!state.mediaSdkReady || !cur.visualId) return;
+  const canvasId = cur.canvasId || state.activeCanvasId;
+  if (canvasId) {
+    await callMediaSdk('ls_canvas.RemoveLayers', {
+      canvasId: String(canvasId),
+      layerIds: [String(cur.visualId)],
+    }).catch(() => {});
+  }
+  await callMediaSdk('ls_visual.Remove', {
+    visualIds: [String(cur.visualId)],
+  }).catch(() => {});
+  state.visualRuntimeState.delete(String(cur.visualId));
 }
 
 async function flushAllDeferredTransitionScenes() {
@@ -2330,13 +2362,26 @@ async function ensureCanvasTransitionFilter(transitionParams, canvasIds = []) {
 
   if (filterId && state.activeCanvasTransitionType === nextType) {
     if (state.activeCanvasTransitionKey !== nextKey) {
+      let setOk = true;
       await callMediaSdk('ls_canvasfilter.SetCanvasFilter', {
         filterId,
         canvasFilter: payload.canvasFilter,
-      }).catch((err) => debugBridgeCatch('ensureCanvasTransitionFilter.setFilter', err));
-      state.activeCanvasTransitionKey = nextKey;
+      }).catch((err) => {
+        setOk = false;
+        debugBridgeCatch('ensureCanvasTransitionFilter.setFilter', err);
+      });
+      if (setOk) {
+        state.activeCanvasTransitionKey = nextKey;
+      } else {
+        // Filter ID was invalidated inside MediaSDK; recreate fresh below.
+        state.activeCanvasTransitionFilterId = null;
+        state.activeCanvasTransitionType = 0;
+        state.activeCanvasTransitionKey = '';
+        filterId = null;
+      }
     }
-  } else {
+  }
+  if (!filterId || state.activeCanvasTransitionType !== nextType) {
     if (filterId) {
       if (state.activeCanvasId) {
         await callMediaSdk('ls_canvas.RemoveFilter', {
@@ -2744,6 +2789,7 @@ const rpcCtx = {
   buildYoutubeStreamConfig,
   callMediaSdk,
   checkAllDynamicVisualsForSizeChanges,
+  cleanupActiveStingerOverlay,
   cleanupDeferredTransitionScene,
   clearGameFallbackTimer,
   clearVisualResyncTimer,
@@ -2838,6 +2884,7 @@ async function gracefulShutdown() {
   liveIm.stop();
   youtubeAuth.closeActiveOAuthServer();
   destroyAllBrowserSources();
+  await cleanupActiveStingerOverlay().catch(() => {});
   if (state.avatarDecoderWin && !state.avatarDecoderWin.isDestroyed()) {
     try {
       state.avatarDecoderWin.destroy();

@@ -41,6 +41,7 @@ pub(in crate::app) struct PreviewJob {
     pub(in crate::app) prog_layers: Option<Vec<ObsLayer>>,
     pub(in crate::app) has_camera_or_media: bool,
     pub(in crate::app) has_mediasdk_capture_layer: bool,
+    pub(in crate::app) force_sdk_preview: bool,
     pub(in crate::app) allow_mediasdk_snapshot: bool,
     pub(in crate::app) fast_scale: bool,
     pub(in crate::app) is_dragging: bool,
@@ -97,8 +98,9 @@ pub(in crate::app) fn spawn_preview_worker(
                 };
                 // The local GDI compositor has no camera, video or phone frames. Switching
                 // to it during a drag drops those sources even when the SDK is still healthy.
-                let prefer_sdk =
-                    job.has_camera_or_media && !job.studio_mode && job.client_opt.is_some();
+                let prefer_sdk = (job.has_camera_or_media || job.force_sdk_preview)
+                    && !job.studio_mode
+                    && job.client_opt.is_some();
                 let local_res = if prefer_sdk { None } else { compose() };
 
                 let snap_cooldown_ms = if prefer_sdk && !job.is_dragging {
@@ -111,11 +113,12 @@ pub(in crate::app) fn spawn_preview_worker(
                     && last_mediasdk_snap.elapsed() >= Duration::from_millis(snap_cooldown_ms);
                 let should_query_mediasdk = snap_cooldown_ok
                     && !job.studio_mode
-                    && job.has_mediasdk_capture_layer
-                    && (job.has_camera_or_media
-                        || local_res
-                            .as_ref()
-                            .is_none_or(|res| res.needs_mediasdk_fallback));
+                    && (job.force_sdk_preview
+                        || (job.has_mediasdk_capture_layer
+                            && (job.has_camera_or_media
+                                || local_res
+                                    .as_ref()
+                                    .is_none_or(|res| res.needs_mediasdk_fallback))));
 
                 if should_query_mediasdk && let Some(client) = &job.client_opt {
                     last_mediasdk_snap = Instant::now();
@@ -325,6 +328,7 @@ fn unavailable_capture_does_not_freeze_or_discard_other_sources() {
                 prog_layers: None,
                 has_camera_or_media: false,
                 has_mediasdk_capture_layer: true,
+                force_sdk_preview: false,
                 allow_mediasdk_snapshot: true,
                 fast_scale: true,
                 is_dragging: false,
