@@ -193,7 +193,11 @@ impl StudioLiteApp {
         if !force_sdk_preview {
             self.sdk_transition_preview_until = None;
         }
-        let effective_preview_ms = if is_dragging || force_sdk_preview {
+        let stinger_anim_active = self
+            .active_transition
+            .as_ref()
+            .is_some_and(|t| t.kind == SceneTransitionKind::Stinger);
+        let effective_preview_ms = if is_dragging || force_sdk_preview || stinger_anim_active {
             Some(16)
         } else {
             cadence.preview_interval_ms

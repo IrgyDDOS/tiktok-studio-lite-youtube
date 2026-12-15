@@ -28,6 +28,44 @@ fn friendly_user_error(raw: &str) -> String {
     }
 }
 
+pub(super) fn detect_stinger_peak_cut_point(frames: &[ColorImage]) -> f32 {
+    if frames.len() < 2 {
+        return 0.5;
+    }
+    let mut scores = Vec::with_capacity(frames.len());
+    let mut max_score = 0u64;
+    for img in frames {
+        let mut opaque = 0u64;
+        for px in img.pixels.iter().step_by(4) {
+            if px.a() >= 200 {
+                opaque += 1;
+            }
+        }
+        if opaque > max_score {
+            max_score = opaque;
+        }
+        scores.push(opaque);
+    }
+    if max_score == 0 {
+        return 0.5;
+    }
+    let threshold = (max_score * 95) / 100;
+    let mut first_peak = 0usize;
+    let mut last_peak = 0usize;
+    let mut found = false;
+    for (i, &sc) in scores.iter().enumerate() {
+        if sc >= threshold {
+            if !found {
+                first_peak = i;
+                found = true;
+            }
+            last_peak = i;
+        }
+    }
+    let mid_idx = ((first_peak + last_peak) as f32) * 0.5;
+    (mid_idx / ((frames.len() - 1) as f32)).clamp(0.10, 0.90)
+}
+
 pub(super) fn paint_stage_with_transition(
     painter: &egui::Painter,
     stage_rect: Rect,
@@ -1292,12 +1330,17 @@ impl StudioLiteApp {
                         self.stinger_preview_loading_path = None;
                     }
                     if !frames.is_empty() && path == self.profile.transition.stinger_path.trim() {
+                        let detected_point = detect_stinger_peak_cut_point(&frames);
                         self.stinger_preview_path = path;
                         self.stinger_preview_frames = frames;
                         self.stinger_last_frame_idx = None;
-                        if auto_apply_duration && detected_duration_ms >= 200 {
-                            self.profile.transition.duration_ms =
-                                detected_duration_ms.clamp(200, 10_000);
+                        self.stinger_detected_point = Some(detected_point);
+                        if auto_apply_duration {
+                            if detected_duration_ms >= 200 {
+                                self.profile.transition.duration_ms =
+                                    detected_duration_ms.clamp(200, 10_000);
+                            }
+                            self.profile.transition.stinger_point = detected_point;
                             self.save_profile();
                             self.apply_scene_transition_to_bridge();
                         }
@@ -2094,8 +2137,12 @@ impl StudioLiteApp {
                             let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                             let base_tex = if raw_t < tr.middle_progress {
                                 tr.from_texture.as_ref().or(to_tex)
+                            } else if to_tex.is_some() {
+                                to_tex
+                            } else if raw_t < (tr.middle_progress + 0.05).min(0.80) {
+                                tr.from_texture.as_ref()
                             } else {
-                                to_tex.or(tr.from_texture.as_ref())
+                                None
                             };
                             if let Some(t) = base_tex {
                                 stage_painter.image(t.id(), stage_rect, full_uv, Color32::WHITE);
@@ -2329,8 +2376,12 @@ impl StudioLiteApp {
                                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                                 let base_tex = if raw_t < tr.middle_progress {
                                     tr.from_texture.as_ref().or(to_tex)
+                                } else if to_tex.is_some() {
+                                    to_tex
+                                } else if raw_t < (tr.middle_progress + 0.05).min(0.80) {
+                                    tr.from_texture.as_ref()
                                 } else {
-                                    to_tex.or(tr.from_texture.as_ref())
+                                    None
                                 };
                                 if let Some(t) = base_tex {
                                     painter.image(t.id(), prog_stage, full_uv, Color32::WHITE);

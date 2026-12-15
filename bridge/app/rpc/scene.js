@@ -177,7 +177,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
     // configured Cut Point (middleProgress * durationMs), swap underlying scene layers underneath
     // the stinger, and dispose the stinger cleanly once playback completes.
     let activeStingerVisualId = null;
-    let stingerTailMs = 0;
+    let stingerCutAt = 0;
+    let stingerEndAt = 0;
+    let deferredStingerRemovals = [];
     const activeTr = state.activeTransitionConfig || {};
     const activeTrKind = String(activeTr.kind || '').trim().toLowerCase();
     const isCrossSceneSwitch =
@@ -202,7 +204,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
       const midRaw = Number(activeTr.middleProgress);
       const stingerMid = Number.isFinite(midRaw) ? Math.max(0.05, Math.min(0.95, midRaw)) : 0.5;
       const cutDelayMs = Math.max(80, Math.round(stingerDurMs * stingerMid));
-      stingerTailMs = Math.max(200, stingerDurMs - cutDelayMs + 250);
+      const stingerStartedAt = Date.now();
+      stingerCutAt = stingerStartedAt + cutDelayMs;
+      stingerEndAt = stingerStartedAt + stingerDurMs + 180;
 
       const stingerFile = activeTr.filePath.trim();
       let createdStinger = null;
@@ -295,15 +299,11 @@ module.exports = function createSceneRpcHandlers(ctx) {
           }
         }
         if (wasPrewarmed) {
-          await callMediaSdk('ls_fav.Seek', {
-            visualId: activeStingerVisualId,
-            seekTime: 0,
-            absolute: true,
-          }).catch(() => {});
+          // Pre-warmed visual is already parked at 0s with restartWhenBecomeActive=true; resume cleanly without mid-start seek stall.
           await callMediaSdk('ls_fav.Resume', { visualId: activeStingerVisualId }).catch(() => {});
         }
-        // Hold outgoing Scene A under the playing Stinger until the exact Cut Point
-        await new Promise((r) => setTimeout(r, cutDelayMs));
+        // Do NOT sleep here: pre-enumerate & create incoming Scene B visuals off-canvas while the
+        // Stinger sweeps in, then swap atomically at exact `stingerCutAt` with zero post-stinger lag!
       }
     }
 
@@ -417,17 +417,24 @@ module.exports = function createSceneRpcHandlers(ctx) {
       await applyLayoutCanvasViewport(width, height);
     };
 
-    // 1. Remove layers no longer in the active scene (only when updating the same canvas in-place)
+    // 1. Remove layers no longer in the active scene (only when updating the same canvas in-place).
+    // During an active Stinger transition, keep outgoing Scene A layers visible under the incoming
+    // Stinger until exact `stingerCutAt`, while Scene B layers are pre-created off-canvas below!
     const toRemoveVisuals = [];
     for (const [clientId, entry] of state.visualLayerMap.entries()) {
       if (!desiredIds.has(clientId)) {
-        clearGameFallbackTimer(clientId);
-        clearVisualResyncTimer(entry.visualId);
-        await destroyEntryVisualFilters(entry);
-        toRemoveVisuals.push(entry.visualId);
-        destroyBrowserSource(clientId, { deleteFiles: entry.kind === 'browser' });
-        state.visualRuntimeState.delete(entry.visualId);
-        state.visualLayerMap.delete(clientId);
+        if (activeStingerVisualId) {
+          deferredStingerRemovals.push([clientId, entry]);
+          state.visualLayerMap.delete(clientId);
+        } else {
+          clearGameFallbackTimer(clientId);
+          clearVisualResyncTimer(entry.visualId);
+          await destroyEntryVisualFilters(entry);
+          toRemoveVisuals.push(entry.visualId);
+          destroyBrowserSource(clientId, { deleteFiles: entry.kind === 'browser' });
+          state.visualRuntimeState.delete(entry.visualId);
+          state.visualLayerMap.delete(clientId);
+        }
       }
     }
     if (toRemoveVisuals.length > 0 && state.activeCanvasId) {
@@ -633,10 +640,20 @@ module.exports = function createSceneRpcHandlers(ctx) {
     }
 
     if (state.activeCanvasId) {
+      if (activeStingerVisualId && stingerCutAt > 0) {
+        // Wait only the remaining time until the Stinger reaches 100% cover (Cut Point).
+        // Incoming Scene B visuals were already created off-canvas above, so the swap below is instant!
+        const remainingCutMs = Math.max(0, stingerCutAt - Date.now());
+        if (remainingCutMs > 0) {
+          await new Promise((r) => setTimeout(r, remainingCutMs));
+        }
+      }
+
       const layoutCanvasInfo = {
         sceneInfo: { layoutMode: state.activeLayoutMode, sceneId: state.activeSceneId },
         canvasId: state.activeCanvasId,
       };
+      const stingerAsyncCropVisuals = [];
       if (newlyAddedVisuals.length > 0) {
         const newlyAddedVisualIds = newlyAddedVisuals.map((item) => item.visualId);
         const attach = () => callMediaSdk('ls_canvas.AddLayers', {
@@ -666,15 +683,22 @@ module.exports = function createSceneRpcHandlers(ctx) {
         // Wait briefly for newly added window/game sources to deliver their first frame and
         // native ApplyGameWindowClientClip insets BEFORE applying SetVisualUniAttr so we never
         // overwrite client-area clipping and can report exact client sourceWidth/sourceHeight.
+        // During an active Stinger cut, apply transform immediately (0ms wait) and refine DWM
+        // client crop asynchronously so Scene B appears instantaneously behind the Stinger!
         for (const added of newlyAddedVisuals) {
           const isWinOrGame =
             added.entry.backend === 'ls_game_client_wgc' ||
             added.entry.backend === 'ls_window' ||
             added.entry.backend === 'ls_game';
           if (isWinOrGame) {
-            await refreshVisualClientCrop(added.entry, { waitForFrameMs: 420 }).catch((err) =>
-              warnScene('refreshVisualClientCrop', err, { visualId: added.visualId })
-            );
+            if (activeStingerVisualId) {
+              await refreshVisualClientCrop(added.entry, { waitForFrameMs: 0 }).catch(() => {});
+              stingerAsyncCropVisuals.push(added);
+            } else {
+              await refreshVisualClientCrop(added.entry, { waitForFrameMs: 420 }).catch((err) =>
+                warnScene('refreshVisualClientCrop', err, { visualId: added.visualId })
+              );
+            }
           }
           const finalUniAttr = buildVisualUniAttrForEntry(
             added.entry,
@@ -704,6 +728,27 @@ module.exports = function createSceneRpcHandlers(ctx) {
         }
       }
 
+      // Atomically detach outgoing Scene A layers right at the Stinger Cut Point
+      if (deferredStingerRemovals.length > 0) {
+        const deferredIds = [];
+        for (const [clientId, entry] of deferredStingerRemovals) {
+          clearGameFallbackTimer(clientId);
+          clearVisualResyncTimer(entry.visualId);
+          await destroyEntryVisualFilters(entry).catch(() => {});
+          deferredIds.push(entry.visualId);
+          destroyBrowserSource(clientId, { deleteFiles: entry.kind === 'browser' });
+          state.visualRuntimeState.delete(entry.visualId);
+        }
+        if (deferredIds.length > 0) {
+          await callMediaSdk('ls_canvas.RemoveLayers', {
+            canvasId: state.activeCanvasId,
+            layerIds: deferredIds,
+          }).catch(() => {});
+          // Destroy old visuals asynchronously so syncObsScene returns immediately after the cut
+          callMediaSdk('ls_visual.Remove', { visualIds: deferredIds }).catch(() => {});
+        }
+      }
+
       const finalOrderIds = activeStingerVisualId
         ? [...orderedVisualIds, activeStingerVisualId]
         : orderedVisualIds;
@@ -717,11 +762,35 @@ module.exports = function createSceneRpcHandlers(ctx) {
           visualIds: orderVisualIdsTopToBottom(finalOrderIds),
         }).catch((err) => warnScene('resetLayerOrder', err));
       }
+      if (stingerAsyncCropVisuals.length > 0) {
+        // Refine DWM client crop in background right after cut without stalling the transition
+        Promise.all(
+          stingerAsyncCropVisuals.map(async (added) => {
+            if (state.visualLayerMap.get(added.clientId) !== added.entry) return;
+            await refreshVisualClientCrop(added.entry, { waitForFrameMs: 320 }).catch(() => {});
+            if (state.visualLayerMap.get(added.clientId) !== added.entry) return;
+            const refined = buildVisualUniAttrForEntry(
+              added.entry,
+              added.entry.layer,
+              width,
+              height,
+              fps
+            );
+            await callMediaSdk('ls_visual.SetVisualUniAttr', {
+              visualId: added.visualId,
+              visualUniAttr: refined,
+            })
+              .then(() => recordAppliedVisualUniAttr(added.entry, refined))
+              .catch(() => {});
+          })
+        ).catch(() => {});
+      }
       if (activeStingerVisualId && state.activeStingerOverlay) {
         const stingerVid = activeStingerVisualId;
+        const remainingTailMs = Math.max(120, stingerEndAt - Date.now());
         state.activeStingerOverlay.timer = setTimeout(() => {
           cleanupActiveStingerOverlay(stingerVid).catch(() => {});
-        }, stingerTailMs);
+        }, remainingTailMs);
       }
     }
 

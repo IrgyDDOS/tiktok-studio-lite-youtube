@@ -1337,6 +1337,19 @@ impl StudioLiteApp {
                                 .color(TEXT_MUTED)
                                 .size(10.5),
                         );
+                        if let Some(auto_pt) = self.stinger_detected_point {
+                            let auto_pct = (auto_pt * 100.0).round() as u32;
+                            if ui
+                                .small_button("Auto")
+                                .on_hover_text(format!(
+                                    "Set cut point to peak-opacity frame ({auto_pct}%)"
+                                ))
+                                .clicked()
+                            {
+                                self.profile.transition.stinger_point = auto_pt;
+                                changed = true;
+                            }
+                        }
                     });
                 }
 
