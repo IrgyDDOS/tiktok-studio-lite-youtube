@@ -1066,6 +1066,12 @@ impl StudioLiteApp {
                     self.catalog = *cat;
                     self.populate_defaults_if_first_run();
                     self.trigger_scene_sync();
+                    if self.profile.transition.kind == SceneTransitionKind::Stinger
+                        && !self.profile.transition.stinger_path.trim().is_empty()
+                    {
+                        self.apply_scene_transition_to_bridge();
+                        self.ensure_stinger_preview_loaded(false);
+                    }
                 }
                 WorkerMsg::GiftsLoaded(scope, gifts) => self.accept_gifts(scope, gifts),
                 WorkerMsg::GameTagsLoaded(tags) => {
@@ -1266,9 +1272,36 @@ impl StudioLiteApp {
                         self.profile.transition.luma_path = path;
                     } else {
                         self.profile.transition.stinger_path = path;
+                        self.stinger_preview_path.clear();
+                        self.stinger_preview_frames.clear();
+                        self.stinger_preview_loading_path = None;
                     }
                     self.save_profile();
                     self.apply_scene_transition_to_bridge();
+                    if !for_luma {
+                        self.ensure_stinger_preview_loaded(true);
+                    }
+                }
+                WorkerMsg::StingerPreviewReady {
+                    path,
+                    frames,
+                    detected_duration_ms,
+                    auto_apply_duration,
+                } => {
+                    if self.stinger_preview_loading_path.as_deref() == Some(path.as_str()) {
+                        self.stinger_preview_loading_path = None;
+                    }
+                    if !frames.is_empty() && path == self.profile.transition.stinger_path.trim() {
+                        self.stinger_preview_path = path;
+                        self.stinger_preview_frames = frames;
+                        self.stinger_last_frame_idx = None;
+                        if auto_apply_duration && detected_duration_ms >= 200 {
+                            self.profile.transition.duration_ms =
+                                detected_duration_ms.clamp(200, 10_000);
+                            self.save_profile();
+                            self.apply_scene_transition_to_bridge();
+                        }
+                    }
                 }
                 WorkerMsg::RecordFolderPicked(folder) => {
                     self.profile.record_output_dir = folder;
@@ -2033,6 +2066,7 @@ impl StudioLiteApp {
 
                 let mut normal_transition_drawn = false;
                 let mut clear_normal_transition = false;
+                let mut normal_stinger_frame_idx: Option<usize> = None;
                 if self.profile.preview_enabled
                     && !self.preview_paused_by_eco
                     && !self.studio_mode
@@ -2049,29 +2083,74 @@ impl StudioLiteApp {
                         .started_at
                         .map_or(0.0, |t0| (t0.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0));
                     if raw_t < 1.0 {
-                        let comp = compute_transition_composite(
-                            stage_rect,
-                            tr.kind,
-                            tr.direction,
-                            tr.color,
-                            raw_t,
-                        );
                         let to_tex = if stage_empty {
                             None
                         } else {
                             self.preview_texture.as_ref()
                         };
-                        paint_stage_with_transition(
-                            &stage_painter,
-                            stage_rect,
-                            tr.from_texture.as_ref(),
-                            to_tex,
-                            comp,
-                        );
-                        ui.ctx().request_repaint();
-                        normal_transition_drawn = true;
+                        if tr.kind == SceneTransitionKind::Stinger
+                            && self.stinger_preview_frames.len() >= 2
+                        {
+                            let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                            let base_tex = if raw_t < tr.middle_progress {
+                                tr.from_texture.as_ref().or(to_tex)
+                            } else {
+                                to_tex.or(tr.from_texture.as_ref())
+                            };
+                            if let Some(t) = base_tex {
+                                stage_painter.image(t.id(), stage_rect, full_uv, Color32::WHITE);
+                            }
+                            let max_idx = self.stinger_preview_frames.len() - 1;
+                            let idx = ((raw_t * (max_idx as f32)).round() as usize).min(max_idx);
+                            normal_stinger_frame_idx = Some(idx);
+                            ui.ctx().request_repaint();
+                            normal_transition_drawn = true;
+                        } else {
+                            let comp = compute_transition_composite(
+                                stage_rect,
+                                tr.kind,
+                                tr.direction,
+                                tr.color,
+                                raw_t,
+                            );
+                            paint_stage_with_transition(
+                                &stage_painter,
+                                stage_rect,
+                                tr.from_texture.as_ref(),
+                                to_tex,
+                                comp,
+                            );
+                            ui.ctx().request_repaint();
+                            normal_transition_drawn = true;
+                        }
                     } else {
                         clear_normal_transition = true;
+                    }
+                }
+                if let Some(idx) = normal_stinger_frame_idx
+                    && let Some(frame_img) = self.stinger_preview_frames.get(idx)
+                {
+                    if self.stinger_last_frame_idx != Some(idx)
+                        || self.stinger_overlay_texture.is_none()
+                    {
+                        if let Some(tex) = &mut self.stinger_overlay_texture {
+                            tex.set(frame_img.clone(), TextureOptions::LINEAR);
+                        } else {
+                            self.stinger_overlay_texture = Some(ui.ctx().load_texture(
+                                "obs_stinger_overlay",
+                                frame_img.clone(),
+                                TextureOptions::LINEAR,
+                            ));
+                        }
+                        self.stinger_last_frame_idx = Some(idx);
+                    }
+                    if let Some(tex) = &self.stinger_overlay_texture {
+                        stage_painter.image(
+                            tex.id(),
+                            stage_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
                     }
                 }
                 if clear_normal_transition {
@@ -2224,6 +2303,7 @@ impl StudioLiteApp {
                         .all(|l| !l.visible || !l.kind.is_visual_renderable());
                     let mut prog_transition_drawn = false;
                     let mut clear_prog_transition = false;
+                    let mut prog_stinger_frame_idx: Option<usize> = None;
                     if let Some(tr) = &mut self.active_transition
                         && tr.target_program
                     {
@@ -2237,29 +2317,76 @@ impl StudioLiteApp {
                             .started_at
                             .map_or(0.0, |t0| (t0.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0));
                         if raw_t < 1.0 {
-                            let comp = compute_transition_composite(
-                                prog_stage,
-                                tr.kind,
-                                tr.direction,
-                                tr.color,
-                                raw_t,
-                            );
                             let to_tex = if prog_stage_empty {
                                 None
                             } else {
                                 self.program_preview_texture.as_ref()
                             };
-                            paint_stage_with_transition(
-                                &painter,
-                                prog_stage,
-                                tr.from_texture.as_ref(),
-                                to_tex,
-                                comp,
-                            );
-                            ui.ctx().request_repaint();
-                            prog_transition_drawn = true;
+                            if tr.kind == SceneTransitionKind::Stinger
+                                && self.stinger_preview_frames.len() >= 2
+                            {
+                                let full_uv =
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                                let base_tex = if raw_t < tr.middle_progress {
+                                    tr.from_texture.as_ref().or(to_tex)
+                                } else {
+                                    to_tex.or(tr.from_texture.as_ref())
+                                };
+                                if let Some(t) = base_tex {
+                                    painter.image(t.id(), prog_stage, full_uv, Color32::WHITE);
+                                }
+                                let max_idx = self.stinger_preview_frames.len() - 1;
+                                let idx =
+                                    ((raw_t * (max_idx as f32)).round() as usize).min(max_idx);
+                                prog_stinger_frame_idx = Some(idx);
+                                ui.ctx().request_repaint();
+                                prog_transition_drawn = true;
+                            } else {
+                                let comp = compute_transition_composite(
+                                    prog_stage,
+                                    tr.kind,
+                                    tr.direction,
+                                    tr.color,
+                                    raw_t,
+                                );
+                                paint_stage_with_transition(
+                                    &painter,
+                                    prog_stage,
+                                    tr.from_texture.as_ref(),
+                                    to_tex,
+                                    comp,
+                                );
+                                ui.ctx().request_repaint();
+                                prog_transition_drawn = true;
+                            }
                         } else {
                             clear_prog_transition = true;
+                        }
+                    }
+                    if let Some(idx) = prog_stinger_frame_idx
+                        && let Some(frame_img) = self.stinger_preview_frames.get(idx)
+                    {
+                        if self.stinger_last_frame_idx != Some(idx)
+                            || self.stinger_overlay_texture.is_none()
+                        {
+                            if let Some(tex) = &mut self.stinger_overlay_texture {
+                                tex.set(frame_img.clone(), TextureOptions::LINEAR);
+                            } else {
+                                self.stinger_overlay_texture = Some(ui.ctx().load_texture(
+                                    "obs_stinger_overlay",
+                                    frame_img.clone(),
+                                    TextureOptions::LINEAR,
+                                ));
+                            }
+                            self.stinger_last_frame_idx = Some(idx);
+                        }
+                        if let Some(tex) = &self.stinger_overlay_texture {
+                            painter.image(
+                                tex.id(),
+                                prog_stage,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
                         }
                     }
                     if clear_prog_transition {

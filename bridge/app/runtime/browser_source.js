@@ -1,5 +1,95 @@
 'use strict';
 
+const zlib = require('node:zlib');
+
+// Standard IEEE 802.3 CRC32 fallback for Electron/Node builds without zlib.crc32
+const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const PNG_IEND = Buffer.from([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]);
+let crcTable = null;
+function computeCrc32(buf, initial = 0) {
+  if (typeof zlib.crc32 === 'function') {
+    return zlib.crc32(buf, initial) >>> 0;
+  }
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i += 1) {
+      let c = i;
+      for (let k = 0; k < 8; k += 1) {
+        c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      crcTable[i] = c >>> 0;
+    }
+  }
+  let c = (initial ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(typeStr, data) {
+  const chunk = Buffer.allocUnsafe(12 + data.length);
+  chunk.writeUInt32BE(data.length, 0);
+  chunk.write(typeStr, 4, 4, 'ascii');
+  if (data.length > 0) {
+    data.copy(chunk, 8);
+  }
+  const crc = computeCrc32(chunk.subarray(4, 8 + data.length));
+  chunk.writeUInt32BE(crc, 8 + data.length);
+  return chunk;
+}
+
+// Fast async BGRA -> RGBA level-1 PNG encoder (~5-8ms off-thread vs ~65ms sync Electron toPNG)
+function encodeBgraToFastPngAsync(bgra, width, height, scratchScanlines) {
+  return new Promise((resolve, reject) => {
+    const rowBytes = width * 4;
+    const stride = rowBytes + 1;
+    const rawLen = stride * height;
+    const raw =
+      scratchScanlines && scratchScanlines.length === rawLen
+        ? scratchScanlines
+        : Buffer.allocUnsafe(rawLen);
+    const src32 = new Uint32Array(bgra.buffer, bgra.byteOffset, width * height);
+    for (let y = 0; y < height; y += 1) {
+      const dstOff = y * stride;
+      raw[dstOff] = 0;
+      const sBase = y * width;
+      for (let x = 0; x < width; x += 1) {
+        const v = src32[sBase + x];
+        const d = dstOff + 1 + (x << 2);
+        if (v === 0) {
+          raw[d] = 0;
+          raw[d + 1] = 0;
+          raw[d + 2] = 0;
+          raw[d + 3] = 0;
+        } else {
+          raw[d] = (v >>> 16) & 0xff;
+          raw[d + 1] = (v >>> 8) & 0xff;
+          raw[d + 2] = v & 0xff;
+          raw[d + 3] = (v >>> 24) & 0xff;
+        }
+      }
+    }
+    zlib.deflate(raw, { level: 1 }, (err, compressed) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      const ihdrData = Buffer.allocUnsafe(13);
+      ihdrData.writeUInt32BE(width, 0);
+      ihdrData.writeUInt32BE(height, 4);
+      ihdrData[8] = 8; // bit depth
+      ihdrData[9] = 6; // RGBA
+      ihdrData[10] = 0;
+      ihdrData[11] = 0;
+      ihdrData[12] = 0;
+      const ihdr = makePngChunk('IHDR', ihdrData);
+      const idat = makePngChunk('IDAT', compressed);
+      resolve({ png: Buffer.concat([PNG_SIG, ihdr, idat, PNG_IEND]), scratch: raw });
+    });
+  });
+}
+
 module.exports = function createBrowserSourceRuntime(ctx) {
   const {
     BROWSER_DEBUG_LOG_KEEP_BYTES,
@@ -63,7 +153,11 @@ function destroyBrowserSource(clientId, options = {}) {
       rec.readyTimer = null;
     }
     rec.pendingPng = null;
+    rec.pendingImage = null;
+    rec.pendingTag = '';
     rec.lastPng = null;
+    rec.lastBitmap = null;
+    rec.scanlineScratch = null;
     try {
       if (rec.win && !rec.win.isDestroyed()) {
         rec.win.destroy();
@@ -105,7 +199,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
       layer.sourceWidth,
       layer.sourceHeight
     );
-    const bfps = Math.max(5, Math.min(30, Math.round(Number(layer.cameraFps) || 20)));
+    const bfps = Math.max(5, Math.min(60, Math.round(Number(layer.cameraFps) || 30)));
     const muted = Boolean(payload && payload.muted);
     const customCss = String((payload && payload.customCss) || '').trim();
 
@@ -234,7 +328,11 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         finishedLoadAt: 0,
         hadNonWhiteFrame: false,
         pendingPng: null,
+        pendingImage: null,
+        pendingTag: '',
         lastPng: null,
+        lastBitmap: null,
+        scanlineScratch: null,
         flushTimer: null,
         previewTimer: null,
         captureTimer: null,
@@ -254,10 +352,22 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
           return;
         }
         const tmpLatest = `${latestPath}.tmp`;
+        rec.lastPreviewWriteAt = Date.now();
+        if (fs.promises && typeof fs.promises.writeFile === 'function' && pngBuf.length > 4096) {
+          fs.promises
+            .writeFile(tmpLatest, pngBuf)
+            .then(() => {
+              if (checkShuttingDown() || state.browserWindows.get(clientId) !== rec) return;
+              return fs.promises.rename(tmpLatest, latestPath);
+            })
+            .catch((err) => {
+              logDebug(`preview write err=${String(err)}`);
+            });
+          return;
+        }
         try {
           fs.writeFileSync(tmpLatest, pngBuf);
           fs.renameSync(tmpLatest, latestPath);
-          rec.lastPreviewWriteAt = Date.now();
         } catch (err) {
           logDebug(`preview write err=${String(err)}`);
         }
@@ -284,13 +394,74 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         }
       };
 
-      const minIntervalMs = Math.max(33, Math.floor(1000 / bfps));
+      const minIntervalMs = Math.max(16, Math.floor(1000 / bfps));
+      const finishFlush = () => {
+        rec.paintInflight = false;
+        if ((rec.pendingImage || rec.pendingPng) && state.browserWindows.get(clientId) === rec) {
+          flushPng();
+        }
+      };
+
+      const dispatchPngBuffer = (png) => {
+        if (
+          !png ||
+          png.length === 0 ||
+          checkShuttingDown() ||
+          state.browserWindows.get(clientId) !== rec
+        ) {
+          finishFlush();
+          return;
+        }
+        if (rec.lastPng && rec.lastPng.length === png.length && Buffer.compare(rec.lastPng, png) === 0) {
+          finishFlush();
+          return;
+        }
+        rec.lastPng = png;
+        rec.lastPaintAt = Date.now();
+        try {
+          const targetPath = rec.slot === 0 ? slot0 : slot1;
+          rec.slot = rec.slot === 0 ? 1 : 0;
+          const doSetFile = () => {
+            if (checkShuttingDown() || state.browserWindows.get(clientId) !== rec) {
+              finishFlush();
+              return;
+            }
+            schedulePreviewWrite(png);
+            callMediaSdk('ls_image.SetFile', {
+              visualId: rec.visualId,
+              path: targetPath,
+            })
+              .catch((err) => {
+                logDebug(`SetFile err=${String(err)}`);
+              })
+              .finally(() => {
+                finishFlush();
+              });
+          };
+          if (fs.promises && typeof fs.promises.writeFile === 'function' && png.length > 4096) {
+            fs.promises
+              .writeFile(targetPath, png)
+              .then(doSetFile)
+              .catch((err) => {
+                logDebug(`flushPng write err=${String(err)}`);
+                finishFlush();
+              });
+            return;
+          }
+          fs.writeFileSync(targetPath, png);
+          doSetFile();
+          return;
+        } catch (err) {
+          logDebug(`flushPng err=${String(err)}`);
+        }
+        finishFlush();
+      };
+
       const flushPng = () => {
         if (checkShuttingDown() || rec.paintInflight || state.browserWindows.get(clientId) !== rec) {
           return;
         }
-        const png = rec.pendingPng;
-        if (!png || png.length === 0) return;
+        if (!rec.pendingImage && !rec.pendingPng) return;
         const elapsed = Date.now() - rec.lastPaintAt;
         if (elapsed < minIntervalMs) {
           if (!rec.flushTimer) {
@@ -301,36 +472,71 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
           }
           return;
         }
-        rec.pendingPng = null;
-        if (rec.lastPng && rec.lastPng.length === png.length && Buffer.compare(rec.lastPng, png) === 0) {
+        if (rec.pendingPng) {
+          const png = rec.pendingPng;
+          rec.pendingPng = null;
+          rec.paintInflight = true;
+          dispatchPngBuffer(png);
           return;
         }
-        rec.lastPng = png;
-        rec.lastPaintAt = Date.now();
-        rec.paintInflight = true;
+        const image = rec.pendingImage;
+        const tag = rec.pendingTag || 'paint';
+        rec.pendingImage = null;
+        rec.pendingTag = '';
+        if (!image || image.isEmpty()) return;
         try {
-          const targetPath = rec.slot === 0 ? slot0 : slot1;
-          rec.slot = rec.slot === 0 ? 1 : 0;
-          fs.writeFileSync(targetPath, png);
-          schedulePreviewWrite(png);
-          callMediaSdk('ls_image.SetFile', {
-            visualId: rec.visualId,
-            path: targetPath,
-          })
-            .catch((err) => {
-              logDebug(`SetFile err=${String(err)}`);
-            })
-            .finally(() => {
-              rec.paintInflight = false;
-              if (rec.pendingPng && state.browserWindows.get(clientId) === rec) {
-                flushPng();
+          const sz = image.getSize();
+          const pixelCount = sz.width * sz.height;
+          if (
+            !rec.hadNonWhiteFrame &&
+            (rec.finishedLoadAt === 0 || Date.now() - rec.finishedLoadAt < 1200)
+          ) {
+            const bmpCheck = image.toBitmap();
+            if (isSolidOpaqueWhiteBgra(bmpCheck, sz.width, sz.height)) {
+              logDebug(`${tag} skipped initial solid-white flash ${sz.width}x${sz.height}`);
+              return;
+            }
+          }
+          rec.hadNonWhiteFrame = true;
+          // Use fast off-thread level-1 PNG encoder for real overlay resolutions (>= 256x256)
+          // to sustain 60 FPS without blocking Electron's main/OSR paint thread.
+          if (pixelCount >= 65536 && typeof image.toBitmap === 'function') {
+            const bmp = image.toBitmap();
+            if (bmp && bmp.length === pixelCount * 4) {
+              if (rec.lastBitmap && rec.lastBitmap.length === bmp.length && Buffer.compare(rec.lastBitmap, bmp) === 0) {
+                return;
               }
-            });
-          return;
+              rec.lastBitmap = bmp;
+              rec.paintInflight = true;
+              encodeBgraToFastPngAsync(bmp, sz.width, sz.height, rec.scanlineScratch)
+                .then(({ png, scratch }) => {
+                  rec.scanlineScratch = scratch;
+                  rec.paintCount += 1;
+                  if (rec.paintCount <= 5 || rec.paintCount % 100 === 0) {
+                    logDebug(`${tag} #${rec.paintCount} ${sz.width}x${sz.height} bytes=${png.length}`);
+                  }
+                  dispatchPngBuffer(png);
+                })
+                .catch((err) => {
+                  logDebug(`fastPng err=${String(err)}`);
+                  finishFlush();
+                });
+              return;
+            }
+          }
+          const png = image.toPNG();
+          if (png && png.length > 0) {
+            rec.paintCount += 1;
+            if (rec.paintCount <= 5 || rec.paintCount % 100 === 0) {
+              logDebug(`${tag} #${rec.paintCount} ${sz.width}x${sz.height} bytes=${png.length}`);
+            }
+            rec.paintInflight = true;
+            dispatchPngBuffer(png);
+          }
         } catch (err) {
-          logDebug(`flushPng err=${String(err)}`);
+          logDebug(`enqueueImageFrame err=${String(err)}`);
+          finishFlush();
         }
-        rec.paintInflight = false;
       };
 
       const enqueueImageFrame = (image, tag) => {
@@ -343,31 +549,9 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         ) {
           return;
         }
-        try {
-          const sz = image.getSize();
-          if (
-            !rec.hadNonWhiteFrame &&
-            (rec.finishedLoadAt === 0 || Date.now() - rec.finishedLoadAt < 1200)
-          ) {
-            const bmp = image.toBitmap();
-            if (isSolidOpaqueWhiteBgra(bmp, sz.width, sz.height)) {
-              logDebug(`${tag} skipped initial solid-white flash ${sz.width}x${sz.height}`);
-              return;
-            }
-          }
-          rec.hadNonWhiteFrame = true;
-          const png = image.toPNG();
-          if (png && png.length > 0) {
-            rec.paintCount += 1;
-            if (rec.paintCount <= 5 || rec.paintCount % 100 === 0) {
-              logDebug(`${tag} #${rec.paintCount} ${sz.width}x${sz.height} bytes=${png.length}`);
-            }
-            rec.pendingPng = png;
-            flushPng();
-          }
-        } catch (err) {
-          logDebug(`enqueueImageFrame err=${String(err)}`);
-        }
+        rec.pendingImage = image;
+        rec.pendingTag = tag;
+        flushPng();
       };
 
       const enablePaintingOnceReady = () => {

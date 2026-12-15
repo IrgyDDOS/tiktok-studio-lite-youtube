@@ -109,7 +109,7 @@ function debugBridgeCatch(context, err) {
   }
 }
 const BROWSER_SOURCE_PARTITION = 'persist:browser-sources';
-const BROWSER_PREVIEW_MIN_INTERVAL_MS = 100; // ~10 fps max disk writes for preview _latest.png
+const BROWSER_PREVIEW_MIN_INTERVAL_MS = 16; // ~60 fps preview updates for _latest.png
 
 const TIKTOK_STUDIO_AID = 8311;
 const MSSDK_DISPATCH_URL = 'https://mssdk-sg.tiktokv.com/';
@@ -280,6 +280,8 @@ const state = {
   pendingTransitionCleanups: new Map(),
   // Temporary top-most ls_fav overlay active during OBS-style Stinger scene transition
   activeStingerOverlay: null,
+  // Pre-warmed paused ls_fav visual ready for instant 0ms Stinger playback on live canvas
+  prewarmedStinger: null,
   lastStreamError: null,
   lastStreamEvent: null,
   activeVideoEncoder: null,
@@ -718,6 +720,7 @@ function loadMediaSdkAddon() {
         clearTimeout(state.activeStingerOverlay.timer);
       }
       state.activeStingerOverlay = null;
+      state.prewarmedStinger = null;
       state.activeStreamId = null;
       state.lastStreamError = 'MediaSDK_Server IPC disconnected';
       state.youtubeStreamId = null;
@@ -2301,6 +2304,67 @@ async function cleanupDeferredTransitionScene(oldCanvasId) {
   }
 }
 
+async function cleanupPrewarmedStinger() {
+  const cur = state.prewarmedStinger;
+  if (!cur) return;
+  state.prewarmedStinger = null;
+  if (!state.mediaSdkReady || !cur.visualId) return;
+  await callMediaSdk('ls_visual.Remove', {
+    visualIds: [String(cur.visualId)],
+  }).catch(() => {});
+  state.visualRuntimeState.delete(String(cur.visualId));
+}
+
+async function prewarmStingerVisual(filePath, width, height, fps) {
+  const cleanPath = String(filePath || '').trim();
+  if (!state.mediaSdkReady || !cleanPath || !fs.existsSync(cleanPath)) return null;
+  const w = Math.max(16, Math.round(Number(width) || state.canvasWidth || 1920));
+  const h = Math.max(16, Math.round(Number(height) || state.canvasHeight || 1080));
+  const f = Math.max(15, Math.round(Number(fps) || state.canvasFps || 60));
+  if (
+    state.prewarmedStinger &&
+    state.prewarmedStinger.filePath === cleanPath &&
+    state.prewarmedStinger.width === w &&
+    state.prewarmedStinger.height === h &&
+    state.prewarmedStinger.visualId
+  ) {
+    return state.prewarmedStinger;
+  }
+  await cleanupPrewarmedStinger().catch(() => {});
+  const stingerLayer = {
+    id: '__stinger_overlay__',
+    kind: 'media',
+    mediaPath: cleanPath,
+    mediaLoop: false,
+    mediaHardDecode: false,
+    mediaVolume: 1.0,
+    x: 0,
+    y: 0,
+    width: w,
+    height: h,
+    sourceWidth: w,
+    sourceHeight: h,
+    visible: true,
+    opacity: 100,
+  };
+  const created = await createVisualForLayer(stingerLayer, w, h, f, {}, null).catch(() => null);
+  if (!created || !created.visualId) return null;
+  const visualId = String(created.visualId);
+  await callMediaSdk('ls_fav.SetRestartWhenBecomeActive', {
+    visualId,
+    restartWhenBecomeActive: true,
+  }).catch(() => {});
+  await callMediaSdk('ls_fav.Pause', { visualId }).catch(() => {});
+  state.prewarmedStinger = {
+    filePath: cleanPath,
+    width: w,
+    height: h,
+    visualId,
+    uniAttr: created.uniAttr || null,
+  };
+  return state.prewarmedStinger;
+}
+
 async function cleanupActiveStingerOverlay(expectedVisualId = null) {
   const cur = state.activeStingerOverlay;
   if (!cur) return;
@@ -2316,6 +2380,29 @@ async function cleanupActiveStingerOverlay(expectedVisualId = null) {
       canvasId: String(canvasId),
       layerIds: [String(cur.visualId)],
     }).catch(() => {});
+  }
+  const activeCfg = state.activeTransitionConfig || {};
+  const stillSameStinger =
+    cur.reusable &&
+    cur.filePath &&
+    String(activeCfg.filePath || '').trim() === cur.filePath &&
+    !state.prewarmedStinger &&
+    !shuttingDown;
+  if (stillSameStinger) {
+    await callMediaSdk('ls_fav.Pause', { visualId: String(cur.visualId) }).catch(() => {});
+    await callMediaSdk('ls_fav.Seek', {
+      visualId: String(cur.visualId),
+      seekTime: 0,
+      absolute: true,
+    }).catch(() => {});
+    state.prewarmedStinger = {
+      filePath: cur.filePath,
+      width: cur.width,
+      height: cur.height,
+      visualId: String(cur.visualId),
+      uniAttr: cur.uniAttr || null,
+    };
+    return;
   }
   await callMediaSdk('ls_visual.Remove', {
     visualIds: [String(cur.visualId)],
@@ -2791,6 +2878,7 @@ const rpcCtx = {
   checkAllDynamicVisualsForSizeChanges,
   cleanupActiveStingerOverlay,
   cleanupDeferredTransitionScene,
+  cleanupPrewarmedStinger,
   clearGameFallbackTimer,
   clearVisualResyncTimer,
   createVisualForLayer,
@@ -2834,6 +2922,7 @@ const rpcCtx = {
   parseGameTagsResponse,
   selectPreferredImageUrl,
   path,
+  prewarmStingerVisual,
   pushLiveStudioSei,
   qrStatusPriority,
   recordAppliedVisualUniAttr,
@@ -2885,6 +2974,7 @@ async function gracefulShutdown() {
   youtubeAuth.closeActiveOAuthServer();
   destroyAllBrowserSources();
   await cleanupActiveStingerOverlay().catch(() => {});
+  await cleanupPrewarmedStinger().catch(() => {});
   if (state.avatarDecoderWin && !state.avatarDecoderWin.isDestroyed()) {
     try {
       state.avatarDecoderWin.destroy();

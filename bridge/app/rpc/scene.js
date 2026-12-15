@@ -11,6 +11,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     callMediaSdk,
     cleanupActiveStingerOverlay,
     cleanupDeferredTransitionScene,
+    cleanupPrewarmedStinger,
     clearGameFallbackTimer,
     clearVisualResyncTimer,
     createVisualForLayer,
@@ -35,6 +36,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     normalizeAudioOptions,
     orderVisualIdsTopToBottom,
     path,
+    prewarmStingerVisual,
     recordAppliedVisualUniAttr,
     refreshVisualClientCrop,
     resolveAppAudioTarget,
@@ -202,38 +204,58 @@ module.exports = function createSceneRpcHandlers(ctx) {
       const cutDelayMs = Math.max(80, Math.round(stingerDurMs * stingerMid));
       stingerTailMs = Math.max(200, stingerDurMs - cutDelayMs + 250);
 
-      const stingerLayer = {
-        id: '__stinger_overlay__',
-        kind: 'media',
-        mediaPath: activeTr.filePath.trim(),
-        mediaLoop: false,
-        mediaHardDecode: false,
-        mediaVolume: 1.0,
-        x: 0,
-        y: 0,
-        width,
-        height,
-        sourceWidth: width,
-        sourceHeight: height,
-        visible: true,
-        opacity: 100,
-      };
-      const createdStinger = await createVisualForLayer(
-        stingerLayer,
-        width,
-        height,
-        fps,
-        {},
-        null
-      ).catch((err) => {
-        warnScene('createStingerVisual', err);
-        return null;
-      });
+      const stingerFile = activeTr.filePath.trim();
+      let createdStinger = null;
+      let wasPrewarmed = false;
+      if (
+        state.prewarmedStinger &&
+        state.prewarmedStinger.filePath === stingerFile &&
+        state.prewarmedStinger.width === width &&
+        state.prewarmedStinger.height === height &&
+        state.prewarmedStinger.visualId
+      ) {
+        createdStinger = state.prewarmedStinger;
+        state.prewarmedStinger = null;
+        wasPrewarmed = true;
+      } else {
+        const stingerLayer = {
+          id: '__stinger_overlay__',
+          kind: 'media',
+          mediaPath: stingerFile,
+          mediaLoop: false,
+          mediaHardDecode: false,
+          mediaVolume: 1.0,
+          x: 0,
+          y: 0,
+          width,
+          height,
+          sourceWidth: width,
+          sourceHeight: height,
+          visible: true,
+          opacity: 100,
+        };
+        createdStinger = await createVisualForLayer(
+          stingerLayer,
+          width,
+          height,
+          fps,
+          {},
+          null
+        ).catch((err) => {
+          warnScene('createStingerVisual', err);
+          return null;
+        });
+      }
       if (createdStinger && createdStinger.visualId) {
         activeStingerVisualId = String(createdStinger.visualId);
         state.activeStingerOverlay = {
           visualId: activeStingerVisualId,
           canvasId: String(state.activeCanvasId),
+          filePath: stingerFile,
+          width,
+          height,
+          uniAttr: createdStinger.uniAttr || null,
+          reusable: true,
           timer: null,
         };
         const canvasInfo = {
@@ -271,6 +293,14 @@ module.exports = function createSceneRpcHandlers(ctx) {
               visualUniAttr: createdStinger.uniAttr,
             }).catch(() => {});
           }
+        }
+        if (wasPrewarmed) {
+          await callMediaSdk('ls_fav.Seek', {
+            visualId: activeStingerVisualId,
+            seekTime: 0,
+            absolute: true,
+          }).catch(() => {});
+          await callMediaSdk('ls_fav.Resume', { visualId: activeStingerVisualId }).catch(() => {});
         }
         // Hold outgoing Scene A under the playing Stinger until the exact Cut Point
         await new Promise((r) => setTimeout(r, cutDelayMs));
@@ -1058,10 +1088,21 @@ module.exports = function createSceneRpcHandlers(ctx) {
     }
     const normKind = String(params.kind || '').trim().toLowerCase();
     if (normKind === 'stinger' || normKind === 'cartoon') {
-      // Stinger uses the canvas-level ls_fav overlay engine; clear any prior canvas transition filter.
+      // Stinger uses the canvas-level ls_fav overlay engine; clear any prior canvas transition filter
+      // and pre-warm the stinger visual so the first scene switch starts at 0ms with zero cold-open lag.
       await ensureCanvasTransitionFilter({ kind: 'cut' }, [state.activeCanvasId]).catch(() => {});
+      const fp = String(params.filePath || '').trim();
+      if (fp && fs.existsSync(fp)) {
+        prewarmStingerVisual(
+          fp,
+          state.canvasWidth || 1920,
+          state.canvasHeight || 1080,
+          state.canvasFps || 60
+        ).catch(() => {});
+      }
       return { applied: true, kind: 'stinger' };
     }
+    cleanupPrewarmedStinger().catch(() => {});
     try {
       const filterId = await ensureCanvasTransitionFilter(params, [state.activeCanvasId]);
       if (!filterId) {
@@ -1072,6 +1113,181 @@ module.exports = function createSceneRpcHandlers(ctx) {
       warnScene('applySceneTransition', err);
     }
     return { applied: false };
+  },
+
+  'mediasdk.prepareStingerPreview': async (params = {}) => {
+    const filePath = String(params.filePath || '').trim();
+    if (!filePath || !fs.existsSync(filePath)) {
+      return { ok: false, reason: 'file_not_found' };
+    }
+    const maxW = Math.max(160, Math.min(960, Math.round(Number(params.maxWidth) || 640)));
+    const maxH = Math.max(90, Math.min(960, Math.round(Number(params.maxHeight) || 360)));
+    const targetFps = Math.max(15, Math.min(60, Math.round(Number(params.fps) || 30)));
+    const st = fs.statSync(filePath);
+    const nodeCrypto = require('node:crypto');
+    const hash = nodeCrypto
+      .createHash('sha1')
+      .update(`${filePath}|${st.size}|${Math.round(st.mtimeMs)}|${maxW}x${maxH}@${targetFps}`)
+      .digest('hex')
+      .slice(0, 16);
+
+    const cacheRoot = path.join(userDataDir, 'stinger_cache');
+    const outDir = path.join(cacheRoot, hash);
+    const metaPath = path.join(outDir, 'meta.json');
+    fs.mkdirSync(outDir, { recursive: true });
+
+    if (fs.existsSync(metaPath)) {
+      try {
+        const cached = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        if (
+          cached &&
+          Array.isArray(cached.framePaths) &&
+          cached.framePaths.length >= 2 &&
+          cached.framePaths.every((p) => fs.existsSync(p))
+        ) {
+          return {
+            ok: true,
+            cached: true,
+            framePaths: cached.framePaths,
+            durationMs: Number(cached.durationMs) || 0,
+            fps: Number(cached.fps) || targetFps,
+          };
+        }
+      } catch {
+        // Corrupt cache manifest; re-extract below.
+      }
+    }
+
+    // Evict oldest sibling stinger cache dirs (keep up to 4 others)
+    try {
+      const dirs = fs
+        .readdirSync(cacheRoot, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && d.name !== hash)
+        .map((d) => ({
+          dir: path.join(cacheRoot, d.name),
+          mtime: fs.statSync(path.join(cacheRoot, d.name)).mtimeMs,
+        }))
+        .sort((a, b) => b.mtime - a.mtime);
+      for (const old of dirs.slice(4)) {
+        fs.rmSync(old.dir, { recursive: true, force: true });
+      }
+    } catch {
+      // Best-effort cache pruning.
+    }
+
+    let framePaths = [];
+    let durationMs = 0;
+
+    // Strategy 1: local ffmpeg (fast scaled RGBA PNG extraction with exact alpha & duration)
+    const cp = require('node:child_process');
+    const findFfmpegBin = () => {
+      try {
+        const probe = cp.spawnSync('ffmpeg', ['-version'], { windowsHide: true, timeout: 2500 });
+        if (!probe.error && probe.status === 0) return 'ffmpeg';
+      } catch {}
+      const candidates = [
+        'C:\\ffmpeg\\bin\\ffmpeg.exe',
+        path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'),
+      ];
+      for (const c of candidates) {
+        if (c && fs.existsSync(c)) return c;
+      }
+      return null;
+    };
+
+    const ffmpegBin = findFfmpegBin();
+    if (ffmpegBin) {
+      await new Promise((resolve) => {
+        const outPattern = path.join(outDir, 'f_%04d.png');
+        const vf = `fps=${targetFps},scale='min(${maxW},iw)':'min(${maxH},ih)':force_original_aspect_ratio=decrease:flags=fast_bilinear,format=rgba`;
+        const args = [
+          '-y',
+          '-hide_banner',
+          '-i',
+          filePath,
+          '-vf',
+          vf,
+          '-frames:v',
+          '120',
+          '-compression_level',
+          '1',
+          outPattern,
+        ];
+        const child = cp.spawn(ffmpegBin, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+        let stderr = '';
+        child.stderr.on('data', (chunk) => {
+          if (stderr.length < 16384) stderr += chunk.toString('utf8');
+        });
+        const killTimer = setTimeout(() => {
+          try {
+            child.kill();
+          } catch {}
+        }, 12000);
+        child.on('close', () => {
+          clearTimeout(killTimer);
+          const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+          if (durMatch) {
+            durationMs = Math.round(
+              (Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])) * 1000
+            );
+          }
+          resolve();
+        });
+        child.on('error', () => {
+          clearTimeout(killTimer);
+          resolve();
+        });
+      });
+
+      framePaths = fs
+        .readdirSync(outDir)
+        .filter((f) => /^f_\d+\.png$/i.test(f))
+        .sort()
+        .map((f) => path.join(outDir, f));
+    }
+
+    // Strategy 2: fallback to MediaSDK built-in ls_image.ExtractVideoFrames (zero external deps)
+    if (framePaths.length < 2 && state.mediaSdkReady) {
+      const requestedDur = Math.max(300, Math.min(5000, Number(params.durationMs) || 1600));
+      const intervalMs = Math.max(25, Math.round(1000 / targetFps));
+      const frameCount = Math.max(8, Math.min(90, Math.ceil(requestedDur / intervalMs)));
+      const res = await callMediaSdk(
+        'ls_image.ExtractVideoFrames',
+        {
+          videoPath: filePath,
+          outputDir: outDir,
+          frameCount,
+          intervalMs,
+          imageFormat: 'png',
+          filenamePrefix: 'sdk_',
+        },
+        12000
+      ).catch(() => null);
+      if (res && res.success && Array.isArray(res.frames) && res.frames.length >= 2) {
+        framePaths = res.frames
+          .map((fr) => fr && fr.imagePath)
+          .filter((p) => typeof p === 'string' && fs.existsSync(p));
+        const lastPts = Number(res.frames[res.frames.length - 1]?.ptsMs) || 0;
+        if (lastPts > 0 && durationMs === 0) {
+          durationMs = lastPts + intervalMs;
+        }
+      }
+    }
+
+    if (framePaths.length < 2) {
+      return { ok: false, reason: 'extract_failed' };
+    }
+    if (durationMs <= 0) {
+      durationMs = Math.round((framePaths.length / targetFps) * 1000);
+    }
+
+    const meta = { filePath, framePaths, durationMs, fps: targetFps };
+    try {
+      fs.writeFileSync(metaPath, JSON.stringify(meta));
+    } catch {
+      // Best-effort cache manifest write.
+    }
+    return { ok: true, cached: false, framePaths, durationMs, fps: targetFps };
   },
 
   // Capture real composited canvas frame for OBS Display Stage preview

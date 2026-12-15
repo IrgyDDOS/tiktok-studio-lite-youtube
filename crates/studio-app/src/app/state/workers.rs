@@ -53,6 +53,7 @@ pub(in crate::app) struct ActiveTransitionAnim {
     pub(in crate::app) duration_ms: u32,
     pub(in crate::app) direction: i32,
     pub(in crate::app) color: [u8; 4],
+    pub(in crate::app) middle_progress: f32,
     pub(in crate::app) target_program: bool,
     pub(in crate::app) from_texture: Option<TextureHandle>,
     pub(in crate::app) created_at: Instant,

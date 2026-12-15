@@ -22,7 +22,7 @@ pub(in crate::app) fn build_browser_source_layer(
     }
     let bw = input.width.clamp(160, 1920) as f32;
     let bh = input.height.clamp(90, 1920) as f32;
-    let bfps = input.fps.clamp(5, 30);
+    let bfps = input.fps.clamp(5, 60);
     let fit_w = bw.min(input.canvas_w);
     let fit_h = bh.min(input.canvas_h);
     Some(ObsLayer {
@@ -282,7 +282,7 @@ impl StudioLiteApp {
                             ui.label(RichText::new("FPS").color(TEXT_SECONDARY).size(11.5));
                             ui.add(
                                 egui::DragValue::new(&mut self.add_source_browser_fps)
-                                    .range(5..=30),
+                                    .range(5..=60),
                             );
                         });
                         ui.add_space(6.0);
@@ -1193,7 +1193,7 @@ mod tests {
         assert_eq!(portrait.source_height, 1920.0);
         assert_eq!(portrait.width, 1080.0);
         assert_eq!(portrait.height, 1920.0);
-        assert_eq!(portrait.camera_fps, 30);
+        assert_eq!(portrait.camera_fps, 60);
         assert_eq!(portrait.payload["muted"], Value::Bool(true));
         assert_eq!(portrait.payload["customCss"], "body { margin: 0; }");
         assert_eq!(portrait.payload["autoFitBounds"], Value::Bool(true));

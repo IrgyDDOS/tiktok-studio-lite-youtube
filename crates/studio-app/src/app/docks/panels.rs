@@ -1291,8 +1291,20 @@ impl StudioLiteApp {
                             .unwrap_or(&self.profile.transition.stinger_path)
                             .to_string()
                     };
+                    let stinger_status = if self.profile.transition.stinger_path.is_empty() {
+                        String::new()
+                    } else if self.stinger_preview_loading_path.is_some() {
+                        " (caching...)".to_string()
+                    } else if self.stinger_preview_path
+                        == self.profile.transition.stinger_path.trim()
+                        && self.stinger_preview_frames.len() >= 2
+                    {
+                        " (60 FPS ready)".to_string()
+                    } else {
+                        String::new()
+                    };
                     ui.label(
-                        RichText::new(fname)
+                        RichText::new(format!("{fname}{stinger_status}"))
                             .color(if self.profile.transition.stinger_path.is_empty() {
                                 STATE_AMBER
                             } else {
@@ -1482,6 +1494,9 @@ impl StudioLiteApp {
         if changed {
             self.save_profile();
             self.apply_scene_transition_to_bridge();
+            if self.profile.transition.kind == SceneTransitionKind::Stinger {
+                self.ensure_stinger_preview_loaded(false);
+            }
         }
     }
 

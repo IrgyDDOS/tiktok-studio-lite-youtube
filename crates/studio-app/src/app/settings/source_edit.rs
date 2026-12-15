@@ -322,7 +322,7 @@ impl StudioLiteApp {
                             }
                             ui.label("FPS");
                             if ui
-                                .add(egui::DragValue::new(&mut layer.camera_fps).range(5..=30))
+                                .add(egui::DragValue::new(&mut layer.camera_fps).range(5..=60))
                                 .changed()
                             {
                                 other_changed = true;

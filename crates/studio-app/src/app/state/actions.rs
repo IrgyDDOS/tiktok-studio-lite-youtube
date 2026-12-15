@@ -966,6 +966,68 @@ impl StudioLiteApp {
         });
     }
 
+    pub(in crate::app) fn ensure_stinger_preview_loaded(&mut self, auto_apply_duration: bool) {
+        if self.profile.transition.kind != SceneTransitionKind::Stinger {
+            return;
+        }
+        let path = self.profile.transition.stinger_path.trim().to_string();
+        if path.is_empty() || !Path::new(&path).exists() {
+            self.stinger_preview_path.clear();
+            self.stinger_preview_frames.clear();
+            self.stinger_preview_loading_path = None;
+            self.stinger_last_frame_idx = None;
+            return;
+        }
+        if self.stinger_preview_path == path && self.stinger_preview_frames.len() >= 2 {
+            return;
+        }
+        if self.stinger_preview_loading_path.as_deref() == Some(path.as_str()) {
+            return;
+        }
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        self.stinger_preview_loading_path = Some(path.clone());
+        let duration_ms = self.profile.transition.duration_ms.clamp(200, 10_000);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = client.call(
+                "mediasdk.prepareStingerPreview",
+                json!({
+                    "filePath": path,
+                    "maxWidth": 640,
+                    "maxHeight": 360,
+                    "fps": 30,
+                    "durationMs": duration_ms,
+                }),
+                Duration::from_secs(20),
+            );
+            let mut frames = Vec::new();
+            let mut detected_duration_ms = 0u32;
+            if let Ok(raw) = res
+                && raw["ok"].as_bool().unwrap_or(false)
+            {
+                detected_duration_ms = raw["durationMs"].as_u64().unwrap_or(0) as u32;
+                if let Some(arr) = raw["framePaths"].as_array() {
+                    for v in arr {
+                        if let Some(fp) = v.as_str()
+                            && let Some(img) =
+                                load_image_file_to_color_image(Path::new(fp), Some((640, 360)))
+                        {
+                            frames.push(img);
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(WorkerMsg::StingerPreviewReady {
+                path,
+                frames,
+                detected_duration_ms,
+                auto_apply_duration,
+            });
+        });
+    }
+
     pub(in crate::app) fn begin_scene_transition(&mut self, target_program: bool) {
         let incoming_idx = if target_program {
             self.program_scene_idx_safe()
@@ -987,7 +1049,38 @@ impl StudioLiteApp {
 
         let tr = self.profile.transition.clone();
         if tr.kind == SceneTransitionKind::Stinger && !tr.stinger_path.trim().is_empty() {
-            // Stream real GPU MediaSDK preview frames during Stinger playback instead of a static cut.
+            let stinger_trimmed = tr.stinger_path.trim();
+            if self.stinger_preview_path == stinger_trimmed
+                && self.stinger_preview_frames.len() >= 2
+            {
+                // 60 FPS GPU-composited Stinger preview right on the live stage (no slow disk snapshot)
+                self.sdk_transition_preview_until = None;
+                self.stinger_last_frame_idx = None;
+                let from_texture = if target_program {
+                    let old = self.program_preview_texture.take();
+                    self.program_tex_slot ^= 1;
+                    old
+                } else {
+                    let old = self.preview_texture.take();
+                    self.preview_tex_slot ^= 1;
+                    old
+                };
+                let now = Instant::now();
+                self.active_transition = Some(ActiveTransitionAnim {
+                    kind: SceneTransitionKind::Stinger,
+                    duration_ms: tr.duration_ms.clamp(200, 10_000),
+                    direction: tr.direction,
+                    color: tr.color,
+                    middle_progress: tr.stinger_point.clamp(0.05, 0.95),
+                    target_program,
+                    from_texture,
+                    created_at: now,
+                    started_at: Some(now),
+                });
+                return;
+            }
+            // Preview cache not ready yet: trigger background extraction and fall back to SDK preview.
+            self.ensure_stinger_preview_loaded(false);
             self.active_transition = None;
             let total_ms = u64::from(tr.duration_ms.clamp(200, 10_000)) + 700;
             self.sdk_transition_preview_until =
@@ -1023,6 +1116,7 @@ impl StudioLiteApp {
             duration_ms: tr.duration_ms.clamp(50, 10_000),
             direction: tr.direction,
             color: tr.color,
+            middle_progress: tr.stinger_point.clamp(0.05, 0.95),
             target_program,
             from_texture,
             created_at: now,
